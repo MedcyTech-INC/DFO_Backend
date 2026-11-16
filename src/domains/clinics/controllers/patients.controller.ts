@@ -23,10 +23,54 @@ export class PatientsController {
         @InjectQueue('dfo_events_queue') private readonly eventsQueue: Queue,
     ) { }
 
+    /**
+     * Checks if a doctor has an assigned appointment with the given patient within the clinic.
+     */
+    private async verifyDoctorPatientAccess(supabase: any, clinicId: string, patientId: string, doctorId: string): Promise<boolean> {
+        const { data, error } = await supabase
+            .from('opdesk_sakhi_clinic_appointments')
+            .select('id')
+            .eq('clinic_id', clinicId)
+            .eq('patient_id', patientId)
+            .eq('doctor_id', doctorId)
+            .limit(1);
+
+        return !error && Array.isArray(data) && data.length > 0;
+    }
+
+    /**
+     * Enforces that doctors can only view/access patients with whom they have an assigned appointment.
+     */
+    private async checkPatientAccess(supabase: any, clinicId: string | undefined, patientId: string): Promise<void> {
+        if (!clinicId) {
+            throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+        }
+        const role = TenantContext.getRole()?.toLowerCase();
+        const currentUserId = TenantContext.getUserId();
+        if (role === 'doctor' && currentUserId) {
+            const hasAccess = await this.verifyDoctorPatientAccess(supabase, clinicId, patientId, currentUserId);
+            if (!hasAccess) {
+                throw new HttpException({
+                    success: false,
+                    error: 'Access denied: You are only authorized to view your own patients',
+                    code: 'ACCESS_DENIED'
+                }, HttpStatus.FORBIDDEN);
+            }
+        }
+    }
+
     @Get()
-    async list(@Query('phone') phone?: string, @Query('q') q?: string, @Query('page') page = '1', @Query('limit') limit = '20') {
+    async list(
+        @Query('phone') phone?: string,
+        @Query('q') q?: string,
+        @Query('page') page = '1',
+        @Query('limit') limit = '20',
+        @Query('doctorId') doctorId?: string,
+        @Query('doctor_id') doctor_id?: string
+    ) {
         const clinic_id = TenantContext.getClinicId();
         const role = TenantContext.getRole()?.toLowerCase();
+        const currentUserId = TenantContext.getUserId();
         const isCroOrAdmin = role === 'cro' || role === 'admin';
 
         if (!clinic_id && !isCroOrAdmin) {
@@ -38,22 +82,170 @@ export class PatientsController {
         const limitNum = Number(limit);
         const from = (pageNum - 1) * limitNum;
         const to = from + limitNum - 1;
+
         try {
+            let patientIdFilter: string[] | null = null;
+            let excludePatientIds: string[] | null = null;
+
+            if (role === 'doctor') {
+                // SECURITY GUARD: Strictly lock to authenticated doctor's ID
+                const { data: apptRows, error: apptErr } = await supabase
+                    .from('opdesk_sakhi_clinic_appointments')
+                    .select('patient_id')
+                    .eq('clinic_id', clinic_id)
+                    .eq('doctor_id', currentUserId)
+                    .not('patient_id', 'is', null);
+
+                if (apptErr) throw apptErr;
+
+                const assignedPatientIds = Array.from(new Set((apptRows || []).map((r: any) => r.patient_id).filter(Boolean))) as string[];
+                if (assignedPatientIds.length === 0) {
+                    return {
+                        success: true,
+                        data: [],
+                        pagination: { page: pageNum, limit: limitNum, total: 0 }
+                    };
+                }
+                patientIdFilter = assignedPatientIds;
+            } else {
+                // Front Desk / Nurse / Admin: clinic-wide access with optional doctor filter
+                const targetDoctorId = doctorId || doctor_id;
+                if (targetDoctorId === 'unassigned') {
+                    // Patients with NO active doctor appointments in clinic
+                    const { data: assignedRows, error: assignedErr } = await supabase
+                        .from('opdesk_sakhi_clinic_appointments')
+                        .select('patient_id')
+                        .eq('clinic_id', clinic_id)
+                        .not('patient_id', 'is', null)
+                        .not('doctor_id', 'is', null)
+                        .neq('status', 'CANCELLED');
+
+                    if (assignedErr) throw assignedErr;
+                    const assignedSet = Array.from(new Set((assignedRows || []).map((r: any) => r.patient_id).filter(Boolean))) as string[];
+                    excludePatientIds = assignedSet;
+                } else if (targetDoctorId && targetDoctorId !== 'all' && this.utils.isUuid(targetDoctorId)) {
+                    // Filter by specific doctor
+                    const { data: doctorRows, error: doctorErr } = await supabase
+                        .from('opdesk_sakhi_clinic_appointments')
+                        .select('patient_id')
+                        .eq('clinic_id', clinic_id)
+                        .eq('doctor_id', targetDoctorId)
+                        .not('patient_id', 'is', null);
+
+                    if (doctorErr) throw doctorErr;
+                    const targetPatientIds = Array.from(new Set((doctorRows || []).map((r: any) => r.patient_id).filter(Boolean))) as string[];
+                    if (targetPatientIds.length === 0) {
+                        return {
+                            success: true,
+                            data: [],
+                            pagination: { page: pageNum, limit: limitNum, total: 0 }
+                        };
+                    }
+                    patientIdFilter = targetPatientIds;
+                }
+            }
+
             let query = supabase.from('opdesk_sakhi_clinic_patients').select('*', { count: 'exact' });
             if (clinic_id) {
                 query = query.eq('clinic_id', clinic_id);
             }
-            if (phone) query = query.eq('mobile', phone);
-            else if (q) {
-                const safeQ = q.replace(/[,\.()"]/g, '');
-                query = query.or(`name.ilike.%${safeQ}%,mobile.ilike.%${safeQ}%`);
-            } else query = query.order('created_at', { ascending: false });
-            query = query.range(from, to);
+
+            if (patientIdFilter !== null) {
+                query = query.in('id', patientIdFilter);
+            }
+
+            if (excludePatientIds !== null && excludePatientIds.length > 0) {
+                query = query.not('id', 'in', `(${excludePatientIds.join(',')})`);
+            }
+
+            if (phone) {
+                query = query.eq('mobile', phone);
+            } else if (q && q.trim()) {
+                const safeQ = q.trim().replace(/[,\.()"]/g, '');
+                query = query.or(`name.ilike.%${safeQ}%,mobile.ilike.%${safeQ}%,uhid.ilike.%${safeQ}%`);
+            }
+
+            query = query.order('created_at', { ascending: false }).range(from, to);
+
             const { data, error, count } = await query;
             if (error) throw error;
-            return { success: true, data: data ?? [], pagination: { page: pageNum, limit: limitNum, total: count ?? data?.length ?? 0 } };
+
+            const patients = data ?? [];
+
+            // Enrich patients with associated appointment & doctor metadata
+            if (patients.length > 0) {
+                const pIds = patients.map((p: any) => p.id);
+                const { data: appointments, error: apptFetchErr } = await supabase
+                    .from('opdesk_sakhi_clinic_appointments')
+                    .select(`
+                        id, patient_id, doctor_id, appointment_date, start_time, end_time, status, source,
+                        doctor:opdesk_sakhi_clinic_users!doctor_id(id, first_name, last_name, specialization)
+                    `)
+                    .eq('clinic_id', clinic_id)
+                    .in('patient_id', pIds)
+                    .order('appointment_date', { ascending: false })
+                    .order('start_time', { ascending: false });
+
+                if (!apptFetchErr && appointments) {
+                    const apptsByPatient: Record<string, any[]> = {};
+                    appointments.forEach((appt: any) => {
+                        if (!apptsByPatient[appt.patient_id]) apptsByPatient[appt.patient_id] = [];
+                        apptsByPatient[appt.patient_id].push(appt);
+                    });
+
+                    patients.forEach((patient: any) => {
+                        const pAppts = apptsByPatient[patient.id] || [];
+
+                        // Extract unique assigned doctors
+                        const docMap = new Map<string, any>();
+                        pAppts.forEach((a: any) => {
+                            if (a.doctor && a.doctor.id) {
+                                const docName = `${a.doctor.first_name || ''} ${a.doctor.last_name || ''}`.trim() || 'Doctor';
+                                docMap.set(a.doctor.id, {
+                                    id: a.doctor.id,
+                                    name: docName,
+                                    specialization: a.doctor.specialization || 'General'
+                                });
+                            }
+                        });
+
+                        patient.assignedDoctors = Array.from(docMap.values());
+                        patient.assignedDoctorNames = patient.assignedDoctors.map((d: any) => d.name).join(', ') || null;
+
+                        // Latest or most relevant appointment
+                        if (pAppts.length > 0) {
+                            const latest = pAppts[0];
+                            const docName = latest.doctor ? `${latest.doctor.first_name || ''} ${latest.doctor.last_name || ''}`.trim() : null;
+                            patient.latestAppointment = {
+                                id: latest.id,
+                                doctor_id: latest.doctor_id,
+                                doctor_name: docName,
+                                appointment_date: latest.appointment_date,
+                                start_time: latest.start_time,
+                                end_time: latest.end_time,
+                                status: latest.status,
+                                source: latest.source
+                            };
+                            patient.bookingSource = latest.source || null;
+                        } else {
+                            patient.latestAppointment = null;
+                            patient.bookingSource = null;
+                        }
+                    });
+                }
+            }
+
+            return {
+                success: true,
+                data: patients,
+                pagination: {
+                    page: pageNum,
+                    limit: limitNum,
+                    total: count ?? patients.length ?? 0
+                }
+            };
         } catch (error: any) {
-            this.logger.error('GET /api/patients', error);
+            this.logger.error('GET /api/v1/clinics/patients', error);
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
     }
@@ -147,6 +339,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients').select('*').eq('id', id).eq('clinic_id', clinic_id).single();
             if (error?.code === 'PGRST116' || !data) throw new HttpException({ success: false, error: 'Patient not found' }, HttpStatus.NOT_FOUND);
             if (error) throw error;
@@ -172,9 +366,12 @@ export class PatientsController {
     async getPatientDashboardData(@Param('id') id: string) {
         if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
         const clinic_id = TenantContext.getClinicId();
+        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
         const supabase = this.supabaseService.getClient();
 
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             // Fire all 4 requests in parallel to minimize latency
             const [vitalsRes, allergiesRes, historyRes, treatmentsRes] = await Promise.all([
                 supabase.from('opdesk_sakhi_clinic_patient_vitals')
@@ -204,6 +401,7 @@ export class PatientsController {
                 }
             };
         } catch (error: any) {
+            if (error instanceof HttpException) throw error;
             this.logger.error(`GET /api/patients/${id}/dashboard-metrics`, error);
             throw new HttpException('Parallel Fetch Failed', HttpStatus.INTERNAL_SERVER_ERROR);
         }
@@ -218,6 +416,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const items = Array.isArray(body) 
                 ? body 
                 : (Array.isArray(body?.vitals) ? body.vitals : [body]);
@@ -276,6 +476,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { error } = await supabase.from('opdesk_sakhi_clinic_patient_vitals')
                 .delete()
                 .eq('id', vitalId)
@@ -307,6 +509,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             if (!body?.allergy_name) {
                 throw new HttpException({ success: false, error: 'allergy_name is required' }, HttpStatus.BAD_REQUEST);
             }
@@ -348,6 +552,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const updates: any = {};
             if (body.severity) updates.severity = body.severity;
             if (body.reaction !== undefined) updates.reaction = body.reaction;
@@ -389,6 +595,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { error } = await supabase.from('opdesk_sakhi_clinic_allergies')
                 .delete()
                 .eq('id', allergyId)
@@ -421,6 +629,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             if (!body?.condition_name) {
                 throw new HttpException({ success: false, error: 'condition_name is required' }, HttpStatus.BAD_REQUEST);
             }
@@ -474,6 +684,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { error } = await supabase.from('opdesk_sakhi_clinic_medical_history')
                 .delete()
                 .eq('id', historyId)
@@ -506,6 +718,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { data, error } = await supabase.from('opdesk_sakhi_clinic_medical_history')
                 .update({ status: 'RESOLVED' })
                 .eq('id', historyId)
@@ -543,6 +757,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const pageNum = parseInt(page, 10) || 1;
             const limitNum = parseInt(limit, 10) || 20;
             const from = (pageNum - 1) * limitNum;
@@ -580,6 +796,8 @@ export class PatientsController {
         const supabase = this.supabaseService.getClient();
         const tv = this.utils.toValue.bind(this.utils);
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const mobile = tv(body.mobile) ?? tv(body.phone);
             const updatedName = tv(body.name);
 
@@ -637,15 +855,19 @@ export class PatientsController {
 
     @Get(':id/appointments')
     async getPatientAppointments(@Param('id') id: string) {
+        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
         const clinic_id = TenantContext.getClinicId();
         if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { data, error } = await supabase.from('opdesk_sakhi_clinic_appointments').select('*').eq('patient_id', id).eq('clinic_id', clinic_id).order('appointment_date', { ascending: false });
             if (error) throw error;
             return { success: true, data };
         } catch (error: any) {
+            if (error instanceof HttpException) throw error;
             this.logger.error(`GET /api/patients/${id}/appointments`, error);
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
@@ -659,10 +881,13 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { data, error } = await supabase.from('opdesk_sakhi_clinic_patient_notes').select('id, patient_id, author_id, note, created_at').eq('patient_id', id).eq('clinic_id', clinic_id).order('created_at', { ascending: false });
             if (error) throw error;
             return { success: true, data: data ?? [] };
         } catch (error: any) {
+            if (error instanceof HttpException) throw error;
             this.logger.error(`GET /api/patients/${id}/clinical-notes`, error);
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
@@ -677,6 +902,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             if (!body?.note) throw new HttpException({ success: false, error: 'note is required' }, HttpStatus.BAD_REQUEST);
             const payload = this.utils.sanitizePayload({ clinic_id, patient_id: id, author_id: this.utils.isUuid(body?.doctor_id) ? body.doctor_id : null, note: body.note });
             const { data, error } = await supabase.from('opdesk_sakhi_clinic_patient_notes').insert(payload).select().single();
@@ -697,15 +924,19 @@ export class PatientsController {
 
     @Get(':id/notes')
     async getNotes(@Param('id') id: string) {
+        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
         const clinic_id = TenantContext.getClinicId();
         if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes').select('*').eq('patient_id', id).eq('clinic_id', clinic_id).order('created_at', { ascending: false });
             if (error) throw error;
             return { success: true, data };
         } catch (error: any) {
+            if (error instanceof HttpException) throw error;
             this.logger.error(`GET /api/patients/${id}/notes`, error);
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
@@ -719,6 +950,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             if (!body?.doctor_id) throw new HttpException({ success: false, error: 'doctor_id is required' }, HttpStatus.BAD_REQUEST);
             const payload = this.utils.sanitizePayload({ clinic_id, patient_id: id, doctor_id: body.doctor_id, appointment_id: body.appointment_id, subjective: body.subjective, objective: body.objective, assessment: body.assessment, plan: body.plan });
             const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes').insert(payload).select().single();
@@ -745,6 +978,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const actor_id = TenantContext.getUserId();
 
             // Fetch original note for compliance checks
@@ -800,6 +1035,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const actor_id = TenantContext.getUserId();
 
             // Fetch original note for auth check
@@ -847,6 +1084,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments')
                 .select('*')
                 .eq('patient_id', id)
@@ -855,6 +1094,7 @@ export class PatientsController {
             if (error) throw error;
             return { success: true, data };
         } catch (error: any) {
+            if (error instanceof HttpException) throw error;
             this.logger.error(`GET /api/patients/${id}/treatments`, error);
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
@@ -868,6 +1108,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             if (!body?.treatment_name) throw new HttpException({ success: false, error: 'treatment_name is required' }, HttpStatus.BAD_REQUEST);
 
             // Parent Validation
@@ -919,6 +1161,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             // State Machine Validation
             const { data: existing, error: existingError } = await supabase.from('opdesk_sakhi_clinic_treatments')
                 .select('status')
@@ -975,6 +1219,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             // Soft delete
             const { error } = await supabase.from('opdesk_sakhi_clinic_treatments')
                 .update({ status: 'CANCELLED', updated_at: new Date().toISOString() })
@@ -990,6 +1236,7 @@ export class PatientsController {
 
             return { success: true };
         } catch (error: any) {
+            if (error instanceof HttpException) throw error;
             this.logger.error(`DELETE /api/patients/${id}/treatments/${treatmentId}`, error);
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
@@ -1003,10 +1250,13 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const { data, error } = await supabase.from('opdesk_sakhi_clinic_documents').select('*').eq('patient_id', id).eq('clinic_id', clinic_id).order('created_at', { ascending: false });
             if (error) throw error;
             return { success: true, data: data ?? [] };
         } catch (error: any) {
+            if (error instanceof HttpException) throw error;
             this.logger.error(`GET /api/patients/${id}/documents`, error);
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
@@ -1021,6 +1271,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             const name = body?.name || body?.filename;
             const contentType = body?.contentType || 'application/octet-stream';
             const document_type = body?.document_type || body?.type;
@@ -1066,6 +1318,8 @@ export class PatientsController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            await this.checkPatientAccess(supabase, clinic_id, id);
+
             // Generate a 4-digit PIN if none provided
             const newPin = body.newPin || Math.floor(1000 + Math.random() * 9000).toString();
 
