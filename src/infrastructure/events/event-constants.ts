@@ -8,6 +8,7 @@ export const DFO_EVENTS = {
 
   // Patients
   PATIENT_CREATED: 'patient.created',
+  PATIENT_BULK_IMPORTED: 'patient.bulkImported',
   PATIENT_UPDATED: 'patient.updated',
   PATIENT_DOCUMENT_UPLOADED: 'patient.document.uploaded',
   PATIENT_NOTE_CREATED: 'patient.note.created',

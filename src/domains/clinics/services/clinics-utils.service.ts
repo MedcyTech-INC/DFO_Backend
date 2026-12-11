@@ -24,18 +24,28 @@ export class ClinicsUtilsService {
     }
 
     async generateUhid(supabase: SupabaseClient): Promise<string> {
-        const now = new Date();
-        const year = now.getFullYear();
+        const nextSeq = await this.getNextUhidSequence(supabase);
+        const year = new Date().getFullYear();
+        const sequence = String(nextSeq).padStart(3, '0');
+        return `JAN-${year}-${sequence}`;
+    }
 
-        const { data, error } = await supabase
-            .from('opdesk_sakhi_clinic_patients')
-            .select('uhid')
-            .ilike('uhid', `JAN-${year}-%`);
-
-        if (error) throw error;
-
+    async getNextUhidSequence(supabase: SupabaseClient): Promise<number> {
+        const year = new Date().getFullYear();
+        const pageSize = 1000;
+        let from = 0;
         let maxSequence = 0;
-        if (data && data.length > 0) {
+
+        while (true) {
+            const { data, error } = await supabase
+                .from('opdesk_sakhi_clinic_patients')
+                .select('uhid')
+                .ilike('uhid', `JAN-${year}-%`)
+                .range(from, from + pageSize - 1);
+
+            if (error) throw error;
+            if (!data || data.length === 0) break;
+
             for (const row of data) {
                 if (row.uhid) {
                     const parts = row.uhid.split('-');
@@ -47,11 +57,12 @@ export class ClinicsUtilsService {
                     }
                 }
             }
+
+            if (data.length < pageSize) break;
+            from += pageSize;
         }
 
-        const nextNumber = maxSequence + 1;
-        const sequence = String(nextNumber).padStart(3, '0');
-        return `JAN-${year}-${sequence}`;
+        return maxSequence + 1;
     }
 
     async backfillPatientSnapshot(supabase: SupabaseClient, appointmentId: string): Promise<void> {
