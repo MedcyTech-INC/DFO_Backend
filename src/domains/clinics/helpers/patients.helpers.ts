@@ -34,6 +34,22 @@ export function expandPhoneLookupVariants(cleanMobile: string): string[] {
     return Array.from(variants);
 }
 
+export function extractExternalPatientId(record: any): string | undefined {
+    if (!record || typeof record !== 'object') return undefined;
+    const direct = record.external_patient_id ?? record.externalPatientId;
+    if (direct !== undefined && direct !== null && String(direct).trim() !== '') {
+        return String(direct).trim();
+    }
+    const extra = record.extra_details;
+    if (extra && typeof extra === 'object') {
+        const fromExtra = extra.external_patient_id ?? extra.sparta?.patient_id ?? extra.source_patient_id;
+        if (fromExtra !== undefined && fromExtra !== null && String(fromExtra).trim() !== '') {
+            return String(fromExtra).trim();
+        }
+    }
+    return undefined;
+}
+
 export function normalizeDoctorKey(name: string): string {
     return String(name)
         .trim()

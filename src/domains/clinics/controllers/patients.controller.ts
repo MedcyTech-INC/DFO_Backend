@@ -14,6 +14,7 @@ import * as bcrypt from 'bcrypt';
 import {
     BulkImportFailure,
     expandPhoneLookupVariants,
+    extractExternalPatientId,
     normalizeDoctorKey,
     normalizePatientName,
     parseIsoDateOnly,
@@ -66,7 +67,9 @@ export class PatientsController {
                 if (q && q.trim()) {
                     const safeQ = q.trim().replace(/[,\.()"]/g, '');
                     if (safeQ) {
-                        query = query.or(`name.ilike.%${safeQ}%,mobile.ilike.%${safeQ}%,uhid.ilike.%${safeQ}%`);
+                        query = query.or(
+                            `name.ilike.%${safeQ}%,mobile.ilike.%${safeQ}%,uhid.ilike.%${safeQ}%,extra_details->>external_patient_id.ilike.%${safeQ}%,extra_details->sparta->>patient_id.ilike.%${safeQ}%`,
+                        );
                     }
                 }
                 if (status && status !== 'All Patients') {
@@ -173,27 +176,49 @@ export class PatientsController {
                 throw new HttpException({ success: false, error: 'A patient with this exact name and mobile number already exists' }, HttpStatus.CONFLICT);
             }
 
-            const uhid = tv(body?.uhid) || (await this.utils.generateUhid(supabase));
+            const autoGenerateUhid = !tv(body?.uhid);
+            let uhid = tv(body?.uhid) || (await this.utils.generateUhid(supabase));
             const rawPin = Math.floor(1000 + Math.random() * 9000).toString();
             const pin_hash = await bcrypt.hash(rawPin, 10);
+            const rawExtra = body?.extra_details;
+            const extra_details =
+                rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra) ? rawExtra : {};
 
-            const payload = this.utils.sanitizePayload({
-                clinic_id, uhid, lead_id: tv(body.lead_id), name, relation: tv(body.relation), marital_status, gender,
-                dob: tv(body.dob), age: tv(body.age), blood_group: tv(body.blood_group) ?? tv(body.bloodGroup),
-                aadhar: tv(body.aadhar), mobile: cleanMobile, email: tv(body.email), house: tv(body.house),
-                street: tv(body.street) ?? tv(body.address), area: tv(body.area), city: tv(body.city),
-                district: tv(body.district), state: tv(body.state),
-                postal_code: tv(body.postal_code) ?? tv(body.postalCode),
-                emergency_contact_name: tv(body.emergency_contact_name),
-                emergency_contact_phone: tv(body.emergency_contact_phone),
-                emergency_contact_relation: tv(body.emergency_contact_relation),
-                assigned_doctor_id: tv(body.assigned_doctor_id),
-                referral_doctor: tv(body.referral_doctor) ?? tv(body.referralDoctor),
-                registration_date, status: tv(body.status),
-                pin_hash // Save the newly generated PIN
-            });
+            const buildPayload = (nextUhid: string) =>
+                this.utils.sanitizePayload({
+                    clinic_id, uhid: nextUhid, lead_id: tv(body.lead_id), name, relation: tv(body.relation), marital_status, gender,
+                    dob: tv(body.dob), age: tv(body.age), blood_group: tv(body.blood_group) ?? tv(body.bloodGroup),
+                    aadhar: tv(body.aadhar), mobile: cleanMobile, email: tv(body.email), house: tv(body.house),
+                    street: tv(body.street) ?? tv(body.address), area: tv(body.area), city: tv(body.city),
+                    district: tv(body.district), state: tv(body.state),
+                    postal_code: tv(body.postal_code) ?? tv(body.postalCode),
+                    location: tv(body.location),
+                    emergency_contact_name: tv(body.emergency_contact_name),
+                    emergency_contact_phone: tv(body.emergency_contact_phone),
+                    emergency_contact_relation: tv(body.emergency_contact_relation),
+                    assigned_doctor_id: tv(body.assigned_doctor_id),
+                    referral_doctor: tv(body.referral_doctor) ?? tv(body.referralDoctor),
+                    registration_date, status: tv(body.status),
+                    extra_details,
+                    pin_hash // Save the newly generated PIN
+                });
 
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients').insert(payload).select().single();
+            let data: any = null;
+            let error: any = null;
+            for (let attempt = 0; attempt < (autoGenerateUhid ? 4 : 1); attempt++) {
+                const res = await supabase.from('opdesk_sakhi_clinic_patients').insert(buildPayload(uhid)).select().single();
+                if (!res.error) {
+                    data = res.data;
+                    error = null;
+                    break;
+                }
+                error = res.error;
+                if (autoGenerateUhid && this.utils.isUhidUniqueViolation(res.error) && attempt < 3) {
+                    uhid = await this.utils.generateUhid(supabase);
+                    continue;
+                }
+                break;
+            }
             if (error) throw error;
 
             const actor_id = TenantContext.getUserId();
@@ -237,11 +262,13 @@ export class PatientsController {
         const tv = this.utils.toValue.bind(this.utils);
 
         try {
-            // 1. Pre-collect batch UHIDs and phone lookup variants for bounded DB dedup
+            const forceGenerateUhid = body?.generate_uhid === true;
+
+            // 1. Pre-collect batch UHIDs (only when explicitly supplied) and phone lookup variants for bounded DB dedup
             const batchUhids = new Set<string>();
             const batchMobileVariants = new Set<string>();
             for (const row of rows) {
-                const rawUhid = tv(row?.uhid);
+                const rawUhid = !forceGenerateUhid ? tv(row?.uhid) : undefined;
                 if (rawUhid) batchUhids.add(String(rawUhid).trim());
                 const rawMobile = tv(row?.mobile) ?? tv(row?.phone);
                 if (rawMobile) {
@@ -345,54 +372,55 @@ export class PatientsController {
                 }
             }
 
-            // 4. Pre-scan batch for duplicate PatientIds or duplicate (Name + Phone) across multiple PatientIds
+            // 4. Pre-scan batch for duplicate explicit UHIDs (only when caller explicitly sends internal uhid)
             const batchUhidRowNums = new Map<string, number[]>();
             const batchPersonGroups = new Map<string, { uhids: Set<string>; rowNums: number[] }>();
-            for (let idx = 0; idx < rows.length; idx++) {
-                const rawRow = rows[idx] || {};
-                const rowNum = typeof rawRow.row === 'number' && rawRow.row > 0 ? rawRow.row : idx + 1;
-                const rawUhid = tv(rawRow.uhid);
-                const uhid = rawUhid ? String(rawUhid).trim() : '';
-                if (!uhid) continue;
+            if (!forceGenerateUhid) {
+                for (let idx = 0; idx < rows.length; idx++) {
+                    const rawRow = rows[idx] || {};
+                    const rowNum = typeof rawRow.row === 'number' && rawRow.row > 0 ? rawRow.row : idx + 1;
+                    const rawUhid = tv(rawRow.uhid);
+                    const uhid = rawUhid ? String(rawUhid).trim() : '';
+                    if (!uhid) continue;
 
-                const uhidList = batchUhidRowNums.get(uhid) || [];
-                uhidList.push(rowNum);
-                batchUhidRowNums.set(uhid, uhidList);
+                    const uhidList = batchUhidRowNums.get(uhid) || [];
+                    uhidList.push(rowNum);
+                    batchUhidRowNums.set(uhid, uhidList);
 
-                const rawName = tv(rawRow.name);
-                const rawMobile = tv(rawRow.mobile) ?? tv(rawRow.phone);
-                if (rawName && rawMobile && isValidPhoneNumber(String(rawMobile).trim())) {
-                    const cleanMob = formatPhoneNumber(String(rawMobile).trim());
-                    const d = cleanMob.replace(/\D/g, '');
-                    const l10 = d.length >= 10 ? d.slice(-10) : d;
-                    const personKey = `${l10 || cleanMob}|${normalizePatientName(String(rawName)).toLowerCase()}`;
-                    const grp = batchPersonGroups.get(personKey) || { uhids: new Set<string>(), rowNums: [] };
-                    grp.uhids.add(uhid);
-                    grp.rowNums.push(rowNum);
-                    batchPersonGroups.set(personKey, grp);
+                    const rawName = tv(rawRow.name);
+                    const rawMobile = tv(rawRow.mobile) ?? tv(rawRow.phone);
+                    if (rawName && rawMobile && isValidPhoneNumber(String(rawMobile).trim())) {
+                        const cleanMob = formatPhoneNumber(String(rawMobile).trim());
+                        const d = cleanMob.replace(/\D/g, '');
+                        const l10 = d.length >= 10 ? d.slice(-10) : d;
+                        const personKey = `${l10 || cleanMob}|${normalizePatientName(String(rawName)).toLowerCase()}`;
+                        const grp = batchPersonGroups.get(personKey) || { uhids: new Set<string>(), rowNums: [] };
+                        grp.uhids.add(uhid);
+                        grp.rowNums.push(rowNum);
+                        batchPersonGroups.set(personKey, grp);
+                    }
                 }
             }
 
-            // 5. Validate and classify every row in the batch
+            // 5. Validate and classify every row in the batch (every row is accounted for)
             const failures: BulkImportFailure[] = [];
-            const validRowsToInsert: { row: number; payload: Record<string, any> }[] = [];
+            const validRowsToInsert: { row: number; needsGeneratedUhid: boolean; externalPatientId?: string; payload: Record<string, any> }[] = [];
             const seenMobileNameInBatch = new Set<string>();
             let alreadyImported = 0;
-            let nextUhidSeq: number | null = null;
-            const currentYear = new Date().getFullYear();
 
             for (let idx = 0; idx < rows.length; idx++) {
                 const rawRow = rows[idx] || {};
                 const rowNum = typeof rawRow.row === 'number' && rawRow.row > 0 ? rawRow.row : idx + 1;
-                const rawUhid = tv(rawRow.uhid);
+                const rawUhid = !forceGenerateUhid ? tv(rawRow.uhid) : undefined;
                 const uhid = rawUhid ? String(rawUhid).trim() : '';
+                const externalPatientId = extractExternalPatientId(rawRow);
                 const rawName = tv(rawRow.name);
                 const rawMobile = tv(rawRow.mobile) ?? tv(rawRow.phone);
 
                 const pushFailure = (reason: string) => {
                     failures.push({
                         row: rowNum,
-                        patientId: uhid,
+                        patientId: uhid || externalPatientId || '',
                         name: rawName ? String(rawName) : '',
                         phone: rawMobile ? String(rawMobile) : '',
                         reason,
@@ -454,7 +482,7 @@ export class PatientsController {
                     continue;
                 }
 
-                // Match existing OP Desk patients by (clinic_id, uhid) or detect conflicts
+                // Match existing OP Desk patients: explicit uhid path vs auto-generated UHID path (shared mobiles allowed)
                 const phoneCandidates = [
                     ...(existingByMobile.get(cleanMobile) || []),
                     ...(last10 ? existingByMobile.get(last10) || [] : []),
@@ -508,22 +536,17 @@ export class PatientsController {
                     }
                 }
 
-                let finalUhid = uhid;
-                if (!finalUhid) {
-                    if (nextUhidSeq === null) {
-                        nextUhidSeq = await this.utils.getNextUhidSequence(supabase);
-                    }
-                    finalUhid = `JAN-${currentYear}-${String(nextUhidSeq).padStart(3, '0')}`;
-                    nextUhidSeq++;
-                }
-
                 const rawExtra = rawRow.extra_details;
                 const extra_details =
-                    rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra) ? rawExtra : {};
+                    rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra) ? { ...rawExtra } : {};
+                if (externalPatientId && !extra_details.external_patient_id) {
+                    extra_details.external_patient_id = externalPatientId;
+                }
 
+                const needsGeneratedUhid = !uhid;
                 const payload = this.utils.sanitizePayload({
                     clinic_id,
-                    uhid: finalUhid,
+                    uhid: needsGeneratedUhid ? '__PENDING_UHID__' : uhid,
                     lead_id: tv(rawRow.lead_id),
                     name,
                     relation: tv(rawRow.relation),
@@ -542,6 +565,7 @@ export class PatientsController {
                     district: tv(rawRow.district),
                     state: tv(rawRow.state),
                     postal_code: tv(rawRow.postal_code) ?? tv(rawRow.postalCode),
+                    location: tv(rawRow.location),
                     emergency_contact_name: tv(rawRow.emergency_contact_name),
                     emergency_contact_phone: tv(rawRow.emergency_contact_phone),
                     emergency_contact_relation: tv(rawRow.emergency_contact_relation),
@@ -553,34 +577,74 @@ export class PatientsController {
                     extra_details,
                 });
 
-                validRowsToInsert.push({ row: rowNum, payload });
+                validRowsToInsert.push({ row: rowNum, needsGeneratedUhid, externalPatientId, payload });
             }
 
-            // 5. Batch insert with row-level fallback if a DB constraint trips on an individual row
+            // Allocate concurrency-safe internal UHIDs for rows requiring auto-generation
+            const allocateMissingUhids = async (items: typeof validRowsToInsert) => {
+                const needCount = items.filter((it) => it.needsGeneratedUhid).length;
+                if (needCount === 0) return;
+                const generated = await this.utils.allocateUhidBatch(supabase, needCount);
+                let gIdx = 0;
+                for (const it of items) {
+                    if (it.needsGeneratedUhid) {
+                        it.payload.uhid = generated[gIdx++];
+                    }
+                }
+            };
+
+            await allocateMissingUhids(validRowsToInsert);
+
+            // 6. Batch insert with UHID collision retry and row-level fallback if a DB constraint trips
             let inserted = 0;
             if (validRowsToInsert.length > 0) {
-                const { error: batchErr } = await supabase
-                    .from('opdesk_sakhi_clinic_patients')
-                    .insert(validRowsToInsert.map((item) => item.payload));
+                let batchErr: any = null;
+                for (let attempt = 0; attempt < 5; attempt++) {
+                    const res = await supabase
+                        .from('opdesk_sakhi_clinic_patients')
+                        .insert(validRowsToInsert.map((item) => item.payload));
+                    if (!res.error) {
+                        batchErr = null;
+                        inserted = validRowsToInsert.length;
+                        break;
+                    }
+                    batchErr = res.error;
+                    if (this.utils.isUhidUniqueViolation(res.error) && validRowsToInsert.some((it) => it.needsGeneratedUhid) && attempt < 4) {
+                        await allocateMissingUhids(validRowsToInsert);
+                        continue;
+                    }
+                    break;
+                }
 
-                if (!batchErr) {
-                    inserted = validRowsToInsert.length;
-                } else {
+                if (batchErr) {
                     this.logger.warn(`Bulk patient batch insert hit error (${batchErr.message}); falling back to row-by-row`);
                     for (const item of validRowsToInsert) {
-                        const { error: rowErr } = await supabase
-                            .from('opdesk_sakhi_clinic_patients')
-                            .insert(item.payload);
-                        if (!rowErr) {
-                            inserted++;
-                        } else {
+                        let rowErr: any = null;
+                        for (let attempt = 0; attempt < (item.needsGeneratedUhid ? 4 : 1); attempt++) {
+                            const res = await supabase
+                                .from('opdesk_sakhi_clinic_patients')
+                                .insert(item.payload);
+                            if (!res.error) {
+                                rowErr = null;
+                                inserted++;
+                                break;
+                            }
+                            rowErr = res.error;
+                            if (item.needsGeneratedUhid && this.utils.isUhidUniqueViolation(res.error) && attempt < 3) {
+                                item.payload.uhid = await this.utils.generateUhid(supabase);
+                                continue;
+                            }
+                            break;
+                        }
+
+                        if (rowErr) {
                             const reason =
                                 rowErr.code === '23505'
                                     ? 'Database unique constraint conflict (duplicate PatientId in clinic)'
                                     : rowErr.message;
                             failures.push({
                                 row: item.row,
-                                patientId: item.payload.uhid || '',
+                                patientId: item.externalPatientId || item.payload.uhid || '',
                                 name: item.payload.name || '',
                                 phone: item.payload.mobile || '',
                                 reason,
@@ -1086,6 +1150,7 @@ export class PatientsController {
                 email: tv(body.email), house: tv(body.house), street: tv(body.street) ?? tv(body.address),
                 area: tv(body.area), city: tv(body.city), district: tv(body.district), state: tv(body.state),
                 postal_code: tv(body.postal_code) ?? tv(body.postalCode),
+                location: tv(body.location),
                 emergency_contact_name: tv(body.emergency_contact_name),
                 emergency_contact_phone: tv(body.emergency_contact_phone),
                 emergency_contact_relation: tv(body.emergency_contact_relation),

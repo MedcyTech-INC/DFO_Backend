@@ -3,6 +3,9 @@ import { SupabaseClient } from '@supabase/supabase-js';
 
 @Injectable()
 export class ClinicsUtilsService {
+    private readonly uhidMutexByYear = new Map<number, Promise<void>>();
+    private readonly highWaterByClient = new WeakMap<object, Map<number, number>>();
+
     isUuid(value: string): boolean {
         return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(value);
     }
@@ -23,15 +26,68 @@ export class ClinicsUtilsService {
         return val;
     }
 
+    formatUhid(seq: number, year = new Date().getFullYear()): string {
+        return `JAN-${year}-${String(seq).padStart(3, '0')}`;
+    }
+
+    isUhidUniqueViolation(error: any): boolean {
+        if (error?.code !== '23505') return false;
+        const msg = `${error?.message || ''} ${error?.details || ''} ${error?.constraint || ''}`.toLowerCase();
+        return msg.includes('uhid');
+    }
+
+    private async withYearLock<T>(year: number, fn: () => Promise<T>): Promise<T> {
+        const prev = this.uhidMutexByYear.get(year) ?? Promise.resolve();
+        let release!: () => void;
+        const next = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const chained = prev.then(() => next);
+        this.uhidMutexByYear.set(year, chained);
+        await prev;
+        try {
+            return await fn();
+        } finally {
+            release();
+            if (this.uhidMutexByYear.get(year) === chained) {
+                this.uhidMutexByYear.delete(year);
+            }
+        }
+    }
+
     async generateUhid(supabase: SupabaseClient): Promise<string> {
-        const nextSeq = await this.getNextUhidSequence(supabase);
-        const year = new Date().getFullYear();
-        const sequence = String(nextSeq).padStart(3, '0');
-        return `JAN-${year}-${sequence}`;
+        const [uhid] = await this.allocateUhidBatch(supabase, 1);
+        return uhid;
+    }
+
+    async allocateUhidBatch(supabase: SupabaseClient, count: number, year = new Date().getFullYear()): Promise<string[]> {
+        if (count <= 0) return [];
+        return this.withYearLock(year, async () => {
+            const dbNext = await this.scanMaxUhidSequence(supabase, year) + 1;
+            let clientMap = this.highWaterByClient.get(supabase as unknown as object);
+            if (!clientMap) {
+                clientMap = new Map<number, number>();
+                this.highWaterByClient.set(supabase as unknown as object, clientMap);
+            }
+            const prevHigh = clientMap.get(year) ?? 0;
+            const startSeq = Math.max(dbNext, prevHigh + 1);
+            const endSeq = startSeq + count - 1;
+            clientMap.set(year, endSeq);
+
+            const result: string[] = [];
+            for (let s = startSeq; s <= endSeq; s++) {
+                result.push(this.formatUhid(s, year));
+            }
+            return result;
+        });
     }
 
     async getNextUhidSequence(supabase: SupabaseClient): Promise<number> {
         const year = new Date().getFullYear();
+        return (await this.scanMaxUhidSequence(supabase, year)) + 1;
+    }
+
+    private async scanMaxUhidSequence(supabase: SupabaseClient, year: number): Promise<number> {
         const pageSize = 1000;
         let from = 0;
         let maxSequence = 0;
@@ -62,7 +118,7 @@ export class ClinicsUtilsService {
             from += pageSize;
         }
 
-        return maxSequence + 1;
+        return maxSequence;
     }
 
     async backfillPatientSnapshot(supabase: SupabaseClient, appointmentId: string): Promise<void> {
