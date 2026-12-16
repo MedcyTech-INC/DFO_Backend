@@ -31,11 +31,18 @@ export class LeadsController {
     async list(
         @Query('page') page = '1', @Query('limit') limit = '20',
         @Query('phone') phone?: string, @Query('status') status?: string, @Query('q') q?: string,
+        @Query('scope') scope?: string,
     ) {
         const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+        if (!clinic_id && !TenantContext.isOrgAdmin()) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
         const supabase = this.supabaseService.getClient();
+        let allowedClinicIds: string[] = clinic_id ? [clinic_id] : [];
+        if (scope === 'org' && TenantContext.isOrgAdmin() && TenantContext.getOrganizationId()) {
+            const { data: orgClinics } = await supabase.from('opdesk_clinics').select('id').eq('organization_id', TenantContext.getOrganizationId());
+            if (orgClinics && orgClinics.length > 0) allowedClinicIds = orgClinics.map((c: any) => c.id);
+        }
+
         const pageNum = Number(page);
         const limitNum = Number(limit);
         const from = (pageNum - 1) * limitNum;
@@ -43,9 +50,14 @@ export class LeadsController {
         try {
             let query = supabase.from('opdesk_sakhi_clinic_leads')
                 .select('*', { count: 'exact' })
-                .eq('clinic_id', clinic_id)
                 .order('date_added', { ascending: false })
                 .range(from, to);
+
+            if (allowedClinicIds.length === 1) {
+                query = query.eq('clinic_id', allowedClinicIds[0]);
+            } else if (allowedClinicIds.length > 1) {
+                query = query.in('clinic_id', allowedClinicIds);
+            }
 
             if (phone) query = query.eq('phone', phone);
             else if (status) query = query.eq('status', status);

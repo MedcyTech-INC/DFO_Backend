@@ -21,16 +21,18 @@ export class FollowUpsController {
     }
 
     @Get()
-    @ApiOperation({ summary: 'Get follow-ups for a clinic' })
+    @ApiOperation({ summary: 'Get follow-ups for a clinic or org' })
     async getFollowUps(
         @Req() req: any,
         @Query('patient_id') patientId?: string,
         @Query('date') date?: string,
-        @Query('status') status?: string
+        @Query('status') status?: string,
+        @Query('scope') scope?: string
     ) {
         const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-        return this.followUpsService.getFollowUps(clinic_id, { patient_id: patientId, date, status });
+        if (!clinic_id && !TenantContext.isOrgAdmin()) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+        const orgId = scope === 'org' && TenantContext.isOrgAdmin() ? TenantContext.getOrganizationId() : undefined;
+        return this.followUpsService.getFollowUps(clinic_id || '', { patient_id: patientId, date, status, organization_id: orgId });
     }
 
     @Patch(':id')

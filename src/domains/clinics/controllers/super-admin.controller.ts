@@ -394,4 +394,231 @@ export class SuperAdminController {
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
     }
+
+    // ------------------------------------------------------------------
+    // Multi-Branch Organization Management
+    // ------------------------------------------------------------------
+
+    @Get('organizations')
+    async listOrganizations() {
+        const supabase = this.supabaseService.getClient();
+        try {
+            const [{ data: orgs, error: orgsErr }, { data: clinics, error: clinicsErr }, { data: allUsers, error: usersErr }] = await Promise.all([
+                supabase.from('opdesk_organizations').select('id, name, is_active, created_at').order('created_at', { ascending: true }),
+                supabase.from('opdesk_clinics').select('id, name, branch_code, specialty, is_active, organization_id, created_at').order('created_at', { ascending: true }),
+                supabase.from('opdesk_sakhi_clinic_users').select('id, email, role, first_name, last_name, clinic_id, organization_id, is_org_admin, is_clinic_admin, is_active').eq('is_super_admin', false),
+            ]);
+            if (orgsErr) throw orgsErr;
+            if (clinicsErr) throw clinicsErr;
+            if (usersErr) throw usersErr;
+
+            const formatUser = (u: any) => ({
+                id: u.id,
+                email: u.email,
+                role: u.role,
+                name: [u.first_name, u.last_name].filter(Boolean).join(' ') || u.email.split('@')[0],
+                clinic_id: u.clinic_id,
+                is_org_admin: !!u.is_org_admin,
+                is_clinic_admin: !!u.is_clinic_admin,
+                is_active: u.is_active !== false,
+            });
+
+            const result = (orgs || []).map((org: any) => {
+                const orgUsers = (allUsers || []).filter((u: any) => u.organization_id === org.id).map(formatUser);
+                return {
+                    ...org,
+                    branches: (clinics || []).filter((c: any) => c.organization_id === org.id),
+                    org_admins: orgUsers.filter((u: any) => u.is_org_admin),
+                    users: orgUsers,
+                    users_count: orgUsers.length,
+                };
+            });
+
+            return { success: true, data: result };
+        } catch (error: any) {
+            this.logger.error('GET /api/v1/superadmin/organizations', error);
+            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    @Post('organizations')
+    async createOrganization(@Body() body: { name?: string }) {
+        const name = (body?.name || '').trim();
+        if (!name) {
+            throw new HttpException({ success: false, error: 'Organization name is required' }, HttpStatus.BAD_REQUEST);
+        }
+        const supabase = this.supabaseService.getClient();
+        try {
+            const { data, error } = await supabase
+                .from('opdesk_organizations')
+                .insert([{ name, is_active: true }])
+                .select('id, name, is_active, created_at')
+                .single();
+            if (error) throw error;
+            return { success: true, data };
+        } catch (error: any) {
+            this.logger.error('POST /api/v1/superadmin/organizations', error);
+            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    @Post('organizations/:orgId/branches')
+    async createBranch(
+        @Param('orgId') orgId: string,
+        @Body() body: { name?: string; branch_code?: string; specialty?: string; address?: string; contact_phone?: string; contact_email?: string },
+    ) {
+        const name = (body?.name || '').trim();
+        const branch_code = (body?.branch_code || '').trim().toUpperCase();
+        if (!name || !branch_code) {
+            throw new HttpException({ success: false, error: 'Branch name and branch_code are required' }, HttpStatus.BAD_REQUEST);
+        }
+        const supabase = this.supabaseService.getClient();
+        try {
+            const { data: org, error: orgErr } = await supabase
+                .from('opdesk_organizations')
+                .select('id, name, is_active')
+                .eq('id', orgId)
+                .maybeSingle();
+            if (orgErr) throw orgErr;
+            if (!org) {
+                throw new HttpException({ success: false, error: 'Organization not found' }, HttpStatus.NOT_FOUND);
+            }
+
+            const { data: branch, error: insErr } = await supabase
+                .from('opdesk_clinics')
+                .insert([{
+                    organization_id: orgId,
+                    name,
+                    branch_code,
+                    specialty: body?.specialty || 'IVF',
+                    address: body?.address || null,
+                    contact_phone: body?.contact_phone || null,
+                    contact_email: body?.contact_email || null,
+                    is_active: true,
+                }])
+                .select('id, name, branch_code, specialty, organization_id, is_active, created_at')
+                .single();
+
+            if (insErr) {
+                if (insErr.code === '23505') {
+                    throw new HttpException({ success: false, error: `branch_code "${branch_code}" already exists in this organization.` }, HttpStatus.CONFLICT);
+                }
+                throw insErr;
+            }
+            return { success: true, data: branch };
+        } catch (error: any) {
+            if (error instanceof HttpException) throw error;
+            this.logger.error(`POST /api/v1/superadmin/organizations/${orgId}/branches`, error);
+            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    @Post('organizations/:orgId/org-admin')
+    async createOrAssignOrgAdmin(
+        @Param('orgId') orgId: string,
+        @Body() body: { email?: string; password?: string; first_name?: string; last_name?: string; role?: string; clinic_id?: string },
+    ) {
+        const email = (body?.email || '').trim().toLowerCase();
+        if (!email) {
+            throw new HttpException({ success: false, error: 'email is required' }, HttpStatus.BAD_REQUEST);
+        }
+        const role = body?.role === 'Doctor' ? 'Doctor' : 'Admin';
+        const supabase = this.supabaseService.getClient();
+        try {
+            const { data: org, error: orgErr } = await supabase
+                .from('opdesk_organizations')
+                .select('id, name')
+                .eq('id', orgId)
+                .maybeSingle();
+            if (orgErr) throw orgErr;
+            if (!org) {
+                throw new HttpException({ success: false, error: 'Organization not found' }, HttpStatus.NOT_FOUND);
+            }
+
+            // Pick target clinic_id inside this org (provided or earliest active branch)
+            let clinicId = body?.clinic_id || null;
+            if (clinicId) {
+                const { data: clinic } = await supabase
+                    .from('opdesk_clinics')
+                    .select('id')
+                    .eq('id', clinicId)
+                    .eq('organization_id', orgId)
+                    .maybeSingle();
+                if (!clinic) {
+                    throw new HttpException({ success: false, error: 'Target clinic_id does not belong to this organization' }, HttpStatus.BAD_REQUEST);
+                }
+            } else {
+                const { data: firstBranch } = await supabase
+                    .from('opdesk_clinics')
+                    .select('id')
+                    .eq('organization_id', orgId)
+                    .eq('is_active', true)
+                    .order('created_at', { ascending: true })
+                    .limit(1)
+                    .maybeSingle();
+                clinicId = firstBranch?.id || null;
+            }
+
+            // Check if user already exists
+            const { data: existing } = await supabase
+                .from('opdesk_sakhi_clinic_users')
+                .select('id, email, organization_id, clinic_id, role')
+                .eq('email', email)
+                .maybeSingle();
+
+            if (existing) {
+                if (existing.organization_id && existing.organization_id !== orgId) {
+                    throw new HttpException({ success: false, error: 'Email already belongs to a different organization' }, HttpStatus.CONFLICT);
+                }
+                const { data: updated, error: updErr } = await supabase
+                    .from('opdesk_sakhi_clinic_users')
+                    .update({ is_org_admin: true, organization_id: orgId, is_active: true })
+                    .eq('id', existing.id)
+                    .select('id, email, role, first_name, last_name, clinic_id, organization_id, is_org_admin')
+                    .single();
+                if (updErr) throw updErr;
+                return { success: true, message: 'Existing user promoted to Org Admin', data: updated };
+            }
+
+            if (!body?.password || !body?.first_name) {
+                throw new HttpException({ success: false, error: 'first_name and password are required when creating a new Org Admin' }, HttpStatus.BAD_REQUEST);
+            }
+
+            const password_hash = await bcrypt.hash(body.password, 10);
+            const { data: created, error: insErr } = await supabase
+                .from('opdesk_sakhi_clinic_users')
+                .insert([{
+                    email,
+                    password_hash,
+                    first_name: body.first_name.trim(),
+                    last_name: body.last_name?.trim() || null,
+                    role,
+                    clinic_id: clinicId,
+                    organization_id: orgId,
+                    is_org_admin: true,
+                    is_clinic_admin: false,
+                    is_super_admin: false,
+                    is_active: true,
+                }])
+                .select('id, email, role, first_name, last_name, clinic_id, organization_id, is_org_admin')
+                .single();
+
+            if (insErr) throw insErr;
+
+            if (clinicId) {
+                await supabase.from('opdesk_clinic_staff').upsert({
+                    user_id: created.id,
+                    clinic_id: clinicId,
+                    role,
+                    is_active: true,
+                }, { onConflict: 'user_id, clinic_id' });
+            }
+
+            return { success: true, message: 'Org Admin created successfully', data: created };
+        } catch (error: any) {
+            if (error instanceof HttpException) throw error;
+            this.logger.error(`POST /api/v1/superadmin/organizations/${orgId}/org-admin`, error);
+            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
 }

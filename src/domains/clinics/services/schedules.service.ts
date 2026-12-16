@@ -50,6 +50,36 @@ export class SchedulesService {
             }
         }
 
+        // 0. Check for overlapping schedules across OTHER branches for this doctor
+        if (schedules && schedules.length > 0) {
+            let otherQuery = supabase
+                .from('opdesk_sakhi_clinic_doctor_schedules')
+                .select('clinic_id, day_of_week, start_time, end_time')
+                .eq('doctor_id', doctorId)
+                .eq('is_active', true);
+
+            if (resolvedClinicId && resolvedClinicId.trim() !== '') {
+                otherQuery = otherQuery.neq('clinic_id', resolvedClinicId);
+            }
+
+            const { data: otherBranchSchedules } = await otherQuery;
+            for (const s of schedules) {
+                const sStart = String(s.start_time).slice(0, 5);
+                const sEnd = String(s.end_time).slice(0, 5);
+                const conflict = (otherBranchSchedules || []).find((o: any) =>
+                    Number(o.day_of_week) === Number(s.day_of_week) &&
+                    sStart < String(o.end_time).slice(0, 5) &&
+                    sEnd > String(o.start_time).slice(0, 5)
+                );
+                if (conflict) {
+                    throw new HttpException(
+                        `Schedule conflict: Doctor already has an active schedule on day ${s.day_of_week} (${String(conflict.start_time).slice(0, 5)}-${String(conflict.end_time).slice(0, 5)}) at another branch.`,
+                        HttpStatus.CONFLICT,
+                    );
+                }
+            }
+        }
+
         // 1. Delete existing template schedules for this doctor
         let deleteQuery = supabase
             .from('opdesk_sakhi_clinic_doctor_schedules')
@@ -132,19 +162,15 @@ export class SchedulesService {
 
         this.logger.log(`Generating availability slots for doctor ${doctorId} from ${dateStrStart} to ${dateStrEnd}`);
 
-        // Fetch existing leaves for this doctor in this date range
+        // Fetch existing leaves for this doctor across ALL branches in this date range
         let doctorLeaves: string[] = [];
         try {
-            let leaveQuery = supabase
+            const { data: leavesData } = await supabase
                 .from('opdesk_sakhi_clinic_doctor_leaves')
                 .select('leave_date')
                 .eq('doctor_id', doctorId)
                 .gte('leave_date', dateStrStart)
                 .lte('leave_date', dateStrEnd);
-            if (resolvedClinicId && resolvedClinicId.trim() !== '') {
-                leaveQuery = leaveQuery.eq('clinic_id', resolvedClinicId);
-            }
-            const { data: leavesData } = await leaveQuery;
             if (leavesData) {
                 doctorLeaves = leavesData.map(l => l.leave_date);
             }

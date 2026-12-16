@@ -3,8 +3,15 @@ import { Reflector } from '@nestjs/core';
 import { PERMISSIONS_KEY } from '../../../infrastructure/security/permissions.decorator';
 import { getRoleTier } from '../../../infrastructure/security/roles.constants';
 
+const CLINICAL_PERMISSIONS = new Set([
+    'can_prescribe',
+    'can_write_clinical_notes',
+    'can_record_vitals',
+    'can_edit_vitals',
+]);
+
 const ROLE_PERMISSIONS: Record<string, string[]> = {
-    'admin': ['can_manage_clinic', 'can_delete_users', 'can_view_patients', 'can_manage_schedule', 'can_manage_rooms', 'can_update_bed_status', 'can_manage_admissions', 'can_write_clinical_notes', 'can_prescribe', 'can_record_vitals', 'can_edit_vitals'],
+    'admin': ['can_manage_clinic', 'can_delete_users', 'can_view_patients', 'can_manage_schedule', 'can_manage_rooms', 'can_update_bed_status', 'can_manage_admissions'],
     'doctor': ['can_manage_clinic', 'can_view_patients', 'can_manage_schedule', 'can_manage_rooms', 'can_update_bed_status', 'can_manage_admissions', 'can_write_clinical_notes', 'can_prescribe', 'can_record_vitals', 'can_edit_vitals'],
     'nurse': ['can_view_patients', 'can_manage_schedule', 'can_manage_rooms', 'can_update_bed_status', 'can_manage_admissions', 'can_write_clinical_notes', 'can_record_vitals', 'can_edit_vitals'],
     'staff_nurse': ['can_view_patients', 'can_manage_schedule', 'can_manage_rooms', 'can_update_bed_status', 'can_manage_admissions', 'can_write_clinical_notes', 'can_record_vitals', 'can_edit_vitals'],
@@ -41,26 +48,33 @@ export class PermissionsGuard implements CanActivate {
             );
         }
 
-        // Super Admins and Clinic Admins bypass all checks
-        if (user.is_super_admin || user.is_clinic_admin) {
-            return true;
+        // Platform Super Admins are restricted to /api/v1/superadmin/* only
+        if (user.is_super_admin) {
+            throw new HttpException(
+                { success: false, error: 'Access Denied: Super Admins cannot access clinic or patient routes.' },
+                HttpStatus.FORBIDDEN
+            );
         }
 
         // Prefer user_role (the actual staff role) over role (which may be 'authenticated' from Supabase JWT)
         const rawRole = user.user_role || user.role;
+        const userRole = (rawRole || '').toLowerCase();
         const userTier = getRoleTier(rawRole);
 
-        // Tier 1 (Doctor / Admin): Absolute God-mode over all clinical & operational permissions
-        if (userTier <= 1) {
+        // Org Admins and Clinic Admins bypass ONLY non-clinical (management/operational) permissions.
+        // Clinical permissions (prescribe, clinical notes, vitals) are strictly enforced by role.
+        const isClinicalCheck = requiredPermissions.some(p => CLINICAL_PERMISSIONS.has(p.toLowerCase()));
+        if (!isClinicalCheck && (user.is_org_admin || user.is_clinic_admin)) {
             return true;
         }
 
-        const userRole = (rawRole || '').toLowerCase();
         let userPermissions = ROLE_PERMISSIONS[userRole] || [];
 
         // Fallback tier-based permissions if custom string role wasn't directly in dictionary
         if (userPermissions.length === 0) {
-            if (userTier === 2) {
+            if (userTier === 1 && userRole !== 'admin') {
+                userPermissions = ROLE_PERMISSIONS['doctor'];
+            } else if (userTier === 2) {
                 userPermissions = ROLE_PERMISSIONS['nurse'];
             } else if (userTier === 3) {
                 userPermissions = ROLE_PERMISSIONS['front_desk'];
@@ -68,7 +82,7 @@ export class PermissionsGuard implements CanActivate {
         }
 
         // Check if the user has AT LEAST ONE of the required permissions
-        const hasPermission = requiredPermissions.some(permission => 
+        const hasPermission = requiredPermissions.some(permission =>
             userPermissions.includes(permission.toLowerCase())
         );
 

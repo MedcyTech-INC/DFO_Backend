@@ -38,9 +38,12 @@ export class HierarchicalRolesGuard implements CanActivate {
             );
         }
 
-        // Super Admins bypass all tier checks
+        // Platform Super Admins are restricted to /api/v1/superadmin/* only
         if (user.is_super_admin) {
-            return true;
+            throw new HttpException(
+                { success: false, error: 'Access Denied: Super Admins cannot access clinic or patient routes.' },
+                HttpStatus.FORBIDDEN,
+            );
         }
 
         const userRole = user.role || user.user_role;

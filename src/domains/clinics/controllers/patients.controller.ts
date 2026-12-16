@@ -33,6 +33,28 @@ export class PatientsController {
         @InjectQueue('dfo_events_queue') private readonly eventsQueue: Queue,
     ) { }
 
+    private async getOrgClinicIds(supabase: any): Promise<string[]> {
+        const clinic_id = TenantContext.getClinicId();
+        let orgId = TenantContext.getOrganizationId();
+        if (!orgId && clinic_id) {
+            const { data: clinicRow } = await supabase
+                .from('opdesk_clinics')
+                .select('organization_id')
+                .eq('id', clinic_id)
+                .maybeSingle();
+            orgId = clinicRow?.organization_id || undefined;
+        }
+        if (!orgId) {
+            return clinic_id ? [clinic_id] : [];
+        }
+        const { data: orgClinics } = await supabase
+            .from('opdesk_clinics')
+            .select('id')
+            .eq('organization_id', orgId);
+        const ids = (orgClinics || []).map((c: any) => c.id).filter(Boolean);
+        return ids.length > 0 ? ids : (clinic_id ? [clinic_id] : []);
+    }
+
     @Get()
     async list(
         @Query('phone') phone?: string,
@@ -42,1614 +64,1686 @@ export class PatientsController {
         @Query('status') status?: string,
         @Query('gender') gender?: string,
         @Query('month') month?: string,
+        @Query('scope') listScope?: string,
     ) {
         const clinic_id = TenantContext.getClinicId();
-        const role = TenantContext.getRole()?.toLowerCase();
-        const isCroOrAdmin = role === 'cro' || role === 'admin';
 
-        if (!clinic_id && !isCroOrAdmin) {
-            throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-        }
-
-        const supabase = this.supabaseService.getClient();
-        const pageNum = Math.max(1, Number(page) || 1);
-        const limitNum = Math.max(1, Math.min(200, Number(limit) || 20));
-        const from = (pageNum - 1) * limitNum;
-        const to = from + limitNum - 1;
-        try {
-            let query = supabase.from('opdesk_sakhi_clinic_patients').select('*', { count: 'exact' });
-            if (clinic_id) {
-                query = query.eq('clinic_id', clinic_id);
+            if (!clinic_id && !TenantContext.isOrgAdmin()) {
+                throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
             }
-            if (phone) {
-                query = query.eq('mobile', phone);
-            } else {
-                if (q && q.trim()) {
-                    const safeQ = q.trim().replace(/[,\.()"]/g, '');
-                    if (safeQ) {
-                        query = query.or(
-                            `name.ilike.%${safeQ}%,mobile.ilike.%${safeQ}%,uhid.ilike.%${safeQ}%,extra_details->>external_patient_id.ilike.%${safeQ}%,extra_details->sparta->>patient_id.ilike.%${safeQ}%`,
-                        );
+
+            const supabase = this.supabaseService.getClient();
+            const useOrgScope = listScope === 'org' || (listScope === undefined && TenantContext.isOrgAdmin() && !clinic_id);
+            const allowedClinicIds = useOrgScope ? await this.getOrgClinicIds(supabase) : (clinic_id ? [clinic_id] : []);
+            const pageNum = Math.max(1, Number(page) || 1);
+            const limitNum = Math.max(1, Math.min(200, Number(limit) || 20));
+            const from = (pageNum - 1) * limitNum;
+            const to = from + limitNum - 1;
+            try {
+                let query = supabase.from('opdesk_sakhi_clinic_patients').select('*', { count: 'exact' });
+                    if (allowedClinicIds.length === 1) {
+                        query = query.eq('clinic_id', allowedClinicIds[0]);
+                    } else if (allowedClinicIds.length > 1) {
+                        query = query.in('clinic_id', allowedClinicIds);
                     }
-                }
-                if (status && status !== 'All Patients') {
-                    query = query.ilike('status', status.trim());
-                }
-                if (gender && gender !== 'All Genders') {
-                    query = query.ilike('gender', gender.trim());
-                }
-                if (month && /^\d{4}-\d{2}$/.test(month.trim())) {
-                    const [yearStr, monStr] = month.trim().split('-');
-                    const y = parseInt(yearStr, 10);
-                    const m = parseInt(monStr, 10);
-                    if (m >= 1 && m <= 12) {
-                        const monthStart = `${yearStr}-${monStr}-01`;
-                        const nextY = m === 12 ? y + 1 : y;
-                        const nextM = m === 12 ? 1 : m + 1;
-                        const nextMonthStart = `${String(nextY).padStart(4, '0')}-${String(nextM).padStart(2, '0')}-01`;
-                        query = query.gte('registration_date', monthStart).lt('registration_date', nextMonthStart);
-                    }
-                }
-                query = query.order('created_at', { ascending: false });
-            }
-            query = query.range(from, to);
-
-            const now = new Date();
-            const curYear = now.getUTCFullYear();
-            const curMon = now.getUTCMonth() + 1;
-            const curMonthStart = `${String(curYear).padStart(4, '0')}-${String(curMon).padStart(2, '0')}-01`;
-            const nextCurY = curMon === 12 ? curYear + 1 : curYear;
-            const nextCurM = curMon === 12 ? 1 : curMon + 1;
-            const curMonthEnd = `${String(nextCurY).padStart(4, '0')}-${String(nextCurM).padStart(2, '0')}-01`;
-
-            const scope = (qBuilder: any) => (clinic_id ? qBuilder.eq('clinic_id', clinic_id) : qBuilder);
-
-            const [listRes, totalRes, activeRes, monthRes] = await Promise.all([
-                query,
-                scope(supabase.from('opdesk_sakhi_clinic_patients').select('id', { count: 'exact', head: true })),
-                scope(supabase.from('opdesk_sakhi_clinic_patients').select('id', { count: 'exact', head: true }).ilike('status', 'Active')),
-                scope(
-                    supabase
-                        .from('opdesk_sakhi_clinic_patients')
-                        .select('id', { count: 'exact', head: true })
-                        .gte('registration_date', curMonthStart)
-                        .lt('registration_date', curMonthEnd),
-                ),
-            ]);
-
-            if (listRes.error) throw listRes.error;
-            const data = listRes.data ?? [];
-            const totalFiltered = listRes.count ?? data.length;
-
-            return {
-                success: true,
-                data,
-                pagination: { page: pageNum, limit: limitNum, total: totalFiltered },
-                summary: {
-                    totalPatients: totalRes.count ?? totalFiltered,
-                    activeCases: activeRes.count ?? 0,
-                    newThisMonth: monthRes.count ?? 0,
-                },
-            };
-        } catch (error: any) {
-            this.logger.error('GET /api/patients', error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post()
-    async create(@Body() body: any) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        const tv = this.utils.toValue.bind(this.utils);
-        try {
-            const rawName = tv(body?.name);
-            const mobile = tv(body?.mobile) ?? tv(body?.phone);
-            const marital_status = tv(body?.marital_status) ?? tv(body?.maritalStatus) ?? null;
-            const registration_date = tv(body?.registration_date) || tv(body?.date) || new Date().toISOString().slice(0, 10);
-            const gender = tv(body?.gender) || null;
-
-            if (!rawName || !mobile) {
-                throw new HttpException({ success: false, error: 'name and mobile (or phone) are required' }, HttpStatus.BAD_REQUEST);
-            }
-
-            // Normalize name: trim whitespace, collapse multiple spaces, title-case consistency
-            const name = String(rawName).trim().replace(/\s+/g, ' ');
-
-            // Strict number format check (supports 10-15 digits, optional leading +)
-            const mobileStr = String(mobile).trim();
-            if (!isValidPhoneNumber(mobileStr)) {
-                throw new HttpException({ success: false, error: 'Invalid mobile number format. Must be a valid 10-15 digit number.' }, HttpStatus.BAD_REQUEST);
-            }
-
-            const cleanMobile = formatPhoneNumber(mobileStr);
-
-            // Allow multiple family members to share the same mobile number.
-            // Only block exact duplicates where both name AND mobile match within the same clinic.
-            // Using .limit(1) instead of .maybeSingle() to safely handle pre-existing duplicates in the DB.
-            const { data: exactDuplicates, error: existingError } = await supabase
-                .from('opdesk_sakhi_clinic_patients').select('id').eq('clinic_id', clinic_id).eq('mobile', cleanMobile).ilike('name', name).limit(1);
-            if (existingError) throw existingError;
-            if (exactDuplicates && exactDuplicates.length > 0) {
-                throw new HttpException({ success: false, error: 'A patient with this exact name and mobile number already exists' }, HttpStatus.CONFLICT);
-            }
-
-            const autoGenerateUhid = !tv(body?.uhid);
-            let uhid = tv(body?.uhid) || (await this.utils.generateUhid(supabase));
-            const rawPin = Math.floor(1000 + Math.random() * 9000).toString();
-            const pin_hash = await bcrypt.hash(rawPin, 10);
-            const rawExtra = body?.extra_details;
-            const extra_details =
-                rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra) ? rawExtra : {};
-
-            const buildPayload = (nextUhid: string) =>
-                this.utils.sanitizePayload({
-                    clinic_id, uhid: nextUhid, lead_id: tv(body.lead_id), name, relation: tv(body.relation), marital_status, gender,
-                    dob: tv(body.dob), age: tv(body.age), blood_group: tv(body.blood_group) ?? tv(body.bloodGroup),
-                    aadhar: tv(body.aadhar), mobile: cleanMobile, email: tv(body.email), house: tv(body.house),
-                    street: tv(body.street) ?? tv(body.address), area: tv(body.area), city: tv(body.city),
-                    district: tv(body.district), state: tv(body.state),
-                    postal_code: tv(body.postal_code) ?? tv(body.postalCode),
-                    location: tv(body.location),
-                    emergency_contact_name: tv(body.emergency_contact_name),
-                    emergency_contact_phone: tv(body.emergency_contact_phone),
-                    emergency_contact_relation: tv(body.emergency_contact_relation),
-                    assigned_doctor_id: tv(body.assigned_doctor_id),
-                    referral_doctor: tv(body.referral_doctor) ?? tv(body.referralDoctor),
-                    registration_date, status: tv(body.status),
-                    extra_details,
-                    pin_hash // Save the newly generated PIN
-                });
-
-            let data: any = null;
-            let error: any = null;
-            for (let attempt = 0; attempt < (autoGenerateUhid ? 4 : 1); attempt++) {
-                const res = await supabase.from('opdesk_sakhi_clinic_patients').insert(buildPayload(uhid)).select().single();
-                if (!res.error) {
-                    data = res.data;
-                    error = null;
-                    break;
-                }
-                error = res.error;
-                if (autoGenerateUhid && this.utils.isUhidUniqueViolation(res.error) && attempt < 3) {
-                    uhid = await this.utils.generateUhid(supabase);
-                    continue;
-                }
-                break;
-            }
-            if (error) throw error;
-
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_CREATED, new PatientEvent(
-                clinic_id, actor_id, data.id, { action: 'create_patient' }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return { success: true, data, generatedPin: rawPin };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            // Handle DB unique constraint violation gracefully (uq_clinic_patient_mobile)
-            // This fires when the DB-level UNIQUE(clinic_id, mobile) constraint hasn't been dropped yet.
-            if (error?.code === '23505') {
-                this.logger.warn('DB unique constraint hit on mobile — constraint needs to be dropped for family member support', { clinic_id, mobile: body?.mobile || body?.phone });
-                throw new HttpException({ success: false, error: 'A patient with this mobile number already exists. To register family members with the same number, the database constraint must be updated.' }, HttpStatus.CONFLICT);
-            }
-            this.logger.error('POST /api/patients', error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post('bulk')
-    async bulkCreate(@Body() body: any) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) {
-            throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-        }
-
-        const rows = body?.rows;
-        if (!Array.isArray(rows)) {
-            throw new HttpException({ success: false, error: 'rows must be an array' }, HttpStatus.BAD_REQUEST);
-        }
-        if (rows.length > 500) {
-            throw new HttpException({ success: false, error: 'Batch size cannot exceed 500 rows per request' }, HttpStatus.BAD_REQUEST);
-        }
-        if (rows.length === 0) {
-            return { success: true, data: { inserted: 0, alreadyImported: 0, failed: 0, failures: [] } };
-        }
-
-        const supabase = this.supabaseService.getClient();
-        const tv = this.utils.toValue.bind(this.utils);
-
-        try {
-            const forceGenerateUhid = body?.generate_uhid === true;
-
-            // 1. Pre-collect batch UHIDs (only when explicitly supplied) and phone lookup variants for bounded DB dedup
-            const batchUhids = new Set<string>();
-            const batchMobileVariants = new Set<string>();
-            for (const row of rows) {
-                const rawUhid = !forceGenerateUhid ? tv(row?.uhid) : undefined;
-                if (rawUhid) batchUhids.add(String(rawUhid).trim());
-                const rawMobile = tv(row?.mobile) ?? tv(row?.phone);
-                if (rawMobile) {
-                    const formatted = formatPhoneNumber(String(rawMobile));
-                    if (formatted) {
-                        expandPhoneLookupVariants(formatted).forEach((v) => batchMobileVariants.add(v));
-                    }
-                }
-            }
-
-            // 2. Fetch existing patients in this clinic matching batch UHIDs or phone numbers
-            const existingByUhid = new Map<string, { id: string; uhid: string; name: string; mobile: string }>();
-            const existingByMobile = new Map<string, { id: string; uhid: string; name: string; mobile: string }[]>();
-
-            const addExisting = (p: { id: string; uhid: string; name: string; mobile: string }) => {
-                if (p.uhid) existingByUhid.set(String(p.uhid).trim(), p);
-                if (p.mobile) {
-                    const norm = formatPhoneNumber(p.mobile);
-                    const list = existingByMobile.get(norm) || [];
-                    if (!list.some((item) => item.id === p.id)) {
-                        list.push(p);
-                        existingByMobile.set(norm, list);
-                    }
-                    const digits = norm.replace(/\D/g, '');
-                    if (digits.length >= 10) {
-                        const last10 = digits.slice(-10);
-                        const last10List = existingByMobile.get(last10) || [];
-                        if (!last10List.some((item) => item.id === p.id)) {
-                            last10List.push(p);
-                            existingByMobile.set(last10, last10List);
+                    if (phone) {
+                        query = query.eq('mobile', phone);
+                    } else {
+                        if (q && q.trim()) {
+                            const safeQ = q.trim().replace(/[,\.()"]/g, '');
+                            if (safeQ) {
+                                query = query.or(
+                                    `name.ilike.%${safeQ}%,mobile.ilike.%${safeQ}%,uhid.ilike.%${safeQ}%,extra_details->>external_patient_id.ilike.%${safeQ}%,extra_details->sparta->>patient_id.ilike.%${safeQ}%`,
+                                );
+                            }
                         }
+                        if (status && status !== 'All Patients') {
+                            query = query.ilike('status', status.trim());
+                        }
+                        if (gender && gender !== 'All Genders') {
+                            query = query.ilike('gender', gender.trim());
+                        }
+                        if (month && /^\d{4}-\d{2}$/.test(month.trim())) {
+                            const [yearStr, monStr] = month.trim().split('-');
+                            const y = parseInt(yearStr, 10);
+                            const m = parseInt(monStr, 10);
+                            if (m >= 1 && m <= 12) {
+                                const monthStart = `${yearStr}-${monStr}-01`;
+                                const nextY = m === 12 ? y + 1 : y;
+                                const nextM = m === 12 ? 1 : m + 1;
+                                const nextMonthStart = `${String(nextY).padStart(4, '0')}-${String(nextM).padStart(2, '0')}-01`;
+                                query = query.gte('registration_date', monthStart).lt('registration_date', nextMonthStart);
+                            }
+                        }
+                        query = query.order('created_at', { ascending: false });
                     }
-                }
-            };
+                    query = query.range(from, to);
 
-            const fetchExistingByColumn = async (column: 'uhid' | 'mobile', values: string[]) => {
-                if (values.length === 0) return;
+                    const now = new Date();
+                    const curYear = now.getUTCFullYear();
+                    const curMon = now.getUTCMonth() + 1;
+                    const curMonthStart = `${String(curYear).padStart(4, '0')}-${String(curMon).padStart(2, '0')}-01`;
+                    const nextCurY = curMon === 12 ? curYear + 1 : curYear;
+                    const nextCurM = curMon === 12 ? 1 : curMon + 1;
+                    const curMonthEnd = `${String(nextCurY).padStart(4, '0')}-${String(nextCurM).padStart(2, '0')}-01`;
 
-                // Keep each PostgREST GET URL well below the ~4 KB upstream proxy limit (avoids 502 Bad Gateway)
-                const MAX_ITEMS_PER_QUERY = 50;
-                const MAX_ENCODED_CHARS_PER_QUERY = 1200;
-                const slices: string[][] = [];
-                let currentSlice: string[] = [];
-                let currentLen = 0;
+                    const scope = (qBuilder: any) => (
+                        allowedClinicIds.length === 1
+                            ? qBuilder.eq('clinic_id', allowedClinicIds[0])
+                            : allowedClinicIds.length > 1
+                                ? qBuilder.in('clinic_id', allowedClinicIds)
+                                : qBuilder
+                    );
 
-                for (const val of values) {
-                    const encodedLen = encodeURIComponent(val).length + 1;
-                    if (
-                        currentSlice.length > 0 &&
-                        (currentSlice.length >= MAX_ITEMS_PER_QUERY || currentLen + encodedLen > MAX_ENCODED_CHARS_PER_QUERY)
-                    ) {
-                        slices.push(currentSlice);
-                        currentSlice = [];
-                        currentLen = 0;
-                    }
-                    currentSlice.push(val);
-                    currentLen += encodedLen;
-                }
-                if (currentSlice.length > 0) {
-                    slices.push(currentSlice);
-                }
-
-                const CONCURRENCY = 4;
-                for (let i = 0; i < slices.length; i += CONCURRENCY) {
-                    const wave = slices.slice(i, i + CONCURRENCY);
-                    const results = await Promise.all(
-                        wave.map((slice) =>
+                    const [listRes, totalRes, activeRes, monthRes] = await Promise.all([
+                        query,
+                        scope(supabase.from('opdesk_sakhi_clinic_patients').select('id', { count: 'exact', head: true })),
+                        scope(supabase.from('opdesk_sakhi_clinic_patients').select('id', { count: 'exact', head: true }).ilike('status', 'Active')),
+                        scope(
                             supabase
                                 .from('opdesk_sakhi_clinic_patients')
-                                .select('id, uhid, name, mobile')
-                                .eq('clinic_id', clinic_id)
-                                .in(column, slice),
+                                .select('id', { count: 'exact', head: true })
+                                .gte('registration_date', curMonthStart)
+                                .lt('registration_date', curMonthEnd),
                         ),
-                    );
-                    for (const { data: rowsChunk, error: chunkErr } of results) {
-                        if (chunkErr) throw chunkErr;
-                        (rowsChunk || []).forEach(addExisting);
-                    }
-                }
-            };
+                    ]);
 
-            await fetchExistingByColumn('uhid', Array.from(batchUhids));
-            await fetchExistingByColumn('mobile', Array.from(batchMobileVariants));
+                    if (listRes.error) throw listRes.error;
+                    const data = listRes.data ?? [];
+                    const totalFiltered = listRes.count ?? data.length;
 
-            // 3. Load clinic staff once to resolve Treatment Doctor names -> assigned_doctor_id UUID
-            const doctorByName = new Map<string, string | null>();
-            const { data: staffRows } = await supabase
-                .from('opdesk_sakhi_clinic_users')
-                .select('id, first_name, last_name, role')
-                .eq('clinic_id', clinic_id);
-
-            for (const s of staffRows || []) {
-                const fullName = normalizePatientName(`${s.first_name || ''} ${s.last_name || ''}`);
-                if (!fullName) continue;
-                const key = normalizeDoctorKey(fullName);
-                if (!key) continue;
-                if (doctorByName.has(key)) {
-                    doctorByName.set(key, null); // Ambiguous duplicate doctor name
-                } else {
-                    doctorByName.set(key, s.id);
+                    return {
+                        success: true,
+                        data,
+                        pagination: { page: pageNum, limit: limitNum, total: totalFiltered },
+                        summary: {
+                            totalPatients: totalRes.count ?? totalFiltered,
+                            activeCases: activeRes.count ?? 0,
+                            newThisMonth: monthRes.count ?? 0,
+                        },
+                    };
+                } catch (error: any) {
+                    this.logger.error('GET /api/patients', error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
                 }
             }
 
-            // 4. Pre-scan batch for duplicate explicit UHIDs (only when caller explicitly sends internal uhid)
-            const batchUhidRowNums = new Map<string, number[]>();
-            const batchPersonGroups = new Map<string, { uhids: Set<string>; rowNums: number[] }>();
-            if (!forceGenerateUhid) {
-                for (let idx = 0; idx < rows.length; idx++) {
-                    const rawRow = rows[idx] || {};
-                    const rowNum = typeof rawRow.row === 'number' && rawRow.row > 0 ? rawRow.row : idx + 1;
-                    const rawUhid = tv(rawRow.uhid);
-                    const uhid = rawUhid ? String(rawUhid).trim() : '';
-                    if (!uhid) continue;
+        @Post()
+            async create(@Body() body: any) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
-                    const uhidList = batchUhidRowNums.get(uhid) || [];
-                    uhidList.push(rowNum);
-                    batchUhidRowNums.set(uhid, uhidList);
+                const supabase = this.supabaseService.getClient();
+                const tv = this.utils.toValue.bind(this.utils);
+                try {
+                    const rawName = tv(body?.name);
+                    const mobile = tv(body?.mobile) ?? tv(body?.phone);
+                    const marital_status = tv(body?.marital_status) ?? tv(body?.maritalStatus) ?? null;
+                    const registration_date = tv(body?.registration_date) || tv(body?.date) || new Date().toISOString().slice(0, 10);
+                    const gender = tv(body?.gender) || null;
 
-                    const rawName = tv(rawRow.name);
-                    const rawMobile = tv(rawRow.mobile) ?? tv(rawRow.phone);
-                    if (rawName && rawMobile && isValidPhoneNumber(String(rawMobile).trim())) {
-                        const cleanMob = formatPhoneNumber(String(rawMobile).trim());
-                        const d = cleanMob.replace(/\D/g, '');
-                        const l10 = d.length >= 10 ? d.slice(-10) : d;
-                        const personKey = `${l10 || cleanMob}|${normalizePatientName(String(rawName)).toLowerCase()}`;
-                        const grp = batchPersonGroups.get(personKey) || { uhids: new Set<string>(), rowNums: [] };
-                        grp.uhids.add(uhid);
-                        grp.rowNums.push(rowNum);
-                        batchPersonGroups.set(personKey, grp);
+                    if (!rawName || !mobile) {
+                        throw new HttpException({ success: false, error: 'name and mobile (or phone) are required' }, HttpStatus.BAD_REQUEST);
                     }
-                }
-            }
 
-            // 5. Validate and classify every row in the batch (every row is accounted for)
-            const failures: BulkImportFailure[] = [];
-            const validRowsToInsert: { row: number; needsGeneratedUhid: boolean; externalPatientId?: string; payload: Record<string, any> }[] = [];
-            const seenMobileNameInBatch = new Set<string>();
-            let alreadyImported = 0;
+                    // Normalize name: trim whitespace, collapse multiple spaces, title-case consistency
+                    const name = String(rawName).trim().replace(/\s+/g, ' ');
 
-            for (let idx = 0; idx < rows.length; idx++) {
-                const rawRow = rows[idx] || {};
-                const rowNum = typeof rawRow.row === 'number' && rawRow.row > 0 ? rawRow.row : idx + 1;
-                const rawUhid = !forceGenerateUhid ? tv(rawRow.uhid) : undefined;
-                const uhid = rawUhid ? String(rawUhid).trim() : '';
-                const externalPatientId = extractExternalPatientId(rawRow);
-                const rawName = tv(rawRow.name);
-                const rawMobile = tv(rawRow.mobile) ?? tv(rawRow.phone);
-
-                const pushFailure = (reason: string) => {
-                    failures.push({
-                        row: rowNum,
-                        patientId: uhid || externalPatientId || '',
-                        name: rawName ? String(rawName) : '',
-                        phone: rawMobile ? String(rawMobile) : '',
-                        reason,
-                    });
-                };
-
-                const dupUhidRows = uhid ? batchUhidRowNums.get(uhid) : undefined;
-                if (dupUhidRows && dupUhidRows.length > 1) {
-                    pushFailure(
-                        `Duplicate PatientId "${uhid}" appears ${dupUhidRows.length} times in batch (rows ${dupUhidRows.join(', ')}) — all matching rows rejected; keep or fix only one`,
-                    );
-                    continue;
-                }
-
-                if (!rawName || !rawMobile) {
-                    pushFailure('name and mobile (or phone) are required');
-                    continue;
-                }
-
-                const name = normalizePatientName(String(rawName));
-                const mobileStr = String(rawMobile).trim();
-                if (!isValidPhoneNumber(mobileStr)) {
-                    pushFailure('Invalid mobile number format. Must be a valid 10-15 digit number.');
-                    continue;
-                }
-                const cleanMobile = formatPhoneNumber(mobileStr);
-                const digits = cleanMobile.replace(/\D/g, '');
-                const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
-
-                if (uhid) {
-                    const personKey = `${last10 || cleanMobile}|${name.toLowerCase()}`;
-                    const personGroup = batchPersonGroups.get(personKey);
-                    if (personGroup && personGroup.uhids.size > 1) {
-                        pushFailure(
-                            `Possible duplicate person "${name}" with phone "${cleanMobile}" under multiple PatientIds (${Array.from(personGroup.uhids).join(', ')}) on rows ${personGroup.rowNums.join(', ')} — all matching rows rejected`,
-                        );
-                        continue;
+                    // Strict number format check (supports 10-15 digits, optional leading +)
+                    const mobileStr = String(mobile).trim();
+                    if (!isValidPhoneNumber(mobileStr)) {
+                        throw new HttpException({ success: false, error: 'Invalid mobile number format. Must be a valid 10-15 digit number.' }, HttpStatus.BAD_REQUEST);
                     }
-                }
 
-                const ageCheck = parsePatientAge(tv(rawRow.age));
-                if (!ageCheck.valid) {
-                    pushFailure(`Invalid age "${rawRow.age}" (must be an integer between 0 and 120)`);
-                    continue;
-                }
+                    const cleanMobile = formatPhoneNumber(mobileStr);
 
-                const regDateInput = tv(rawRow.registration_date) ?? tv(rawRow.date);
-                const regCheck = parseIsoDateOnly(regDateInput);
-                if (!regCheck.valid) {
-                    pushFailure(`Invalid registration_date "${regDateInput}" (expected YYYY-MM-DD)`);
-                    continue;
-                }
-                const registration_date = regCheck.date || new Date().toISOString().slice(0, 10);
+                    // Allow multiple family members to share the same mobile number.
+                    // Only block exact duplicates where both name AND mobile match within the same clinic.
+                    // Using .limit(1) instead of .maybeSingle() to safely handle pre-existing duplicates in the DB.
+                    const { data: exactDuplicates, error: existingError } = await supabase
+                        .from('opdesk_sakhi_clinic_patients').select('id').eq('clinic_id', clinic_id).eq('mobile', cleanMobile).ilike('name', name).limit(1);
+                    if (existingError) throw existingError;
+                    if (exactDuplicates && exactDuplicates.length > 0) {
+                        throw new HttpException({ success: false, error: 'A patient with this exact name and mobile number already exists' }, HttpStatus.CONFLICT);
+                    }
 
-                const dobInput = tv(rawRow.dob);
-                const dobCheck = parseIsoDateOnly(dobInput);
-                if (!dobCheck.valid) {
-                    pushFailure(`Invalid dob "${dobInput}" (expected YYYY-MM-DD)`);
-                    continue;
-                }
+                    const autoGenerateUhid = !tv(body?.uhid);
+                    let uhid = tv(body?.uhid) || (await this.utils.generateUhid(supabase));
+                    const rawPin = Math.floor(1000 + Math.random() * 9000).toString();
+                    const pin_hash = await bcrypt.hash(rawPin, 10);
+                    const rawExtra = body?.extra_details;
+                    const extra_details =
+                        rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra) ? rawExtra : {};
 
-                // Match existing OP Desk patients: explicit uhid path vs auto-generated UHID path (shared mobiles allowed)
-                const phoneCandidates = [
-                    ...(existingByMobile.get(cleanMobile) || []),
-                    ...(last10 ? existingByMobile.get(last10) || [] : []),
-                ];
+                    const buildPayload = (nextUhid: string) =>
+                        this.utils.sanitizePayload({
+                            clinic_id, uhid: nextUhid, lead_id: tv(body.lead_id), name, relation: tv(body.relation), marital_status, gender,
+                            dob: tv(body.dob), age: tv(body.age), blood_group: tv(body.blood_group) ?? tv(body.bloodGroup),
+                            aadhar: tv(body.aadhar), mobile: cleanMobile, email: tv(body.email), house: tv(body.house),
+                            street: tv(body.street) ?? tv(body.address), area: tv(body.area), city: tv(body.city),
+                            district: tv(body.district), state: tv(body.state),
+                            postal_code: tv(body.postal_code) ?? tv(body.postalCode),
+                            location: tv(body.location),
+                            emergency_contact_name: tv(body.emergency_contact_name),
+                            emergency_contact_phone: tv(body.emergency_contact_phone),
+                            emergency_contact_relation: tv(body.emergency_contact_relation),
+                            assigned_doctor_id: tv(body.assigned_doctor_id),
+                            referral_doctor: tv(body.referral_doctor) ?? tv(body.referralDoctor),
+                            registration_date, status: tv(body.status),
+                            extra_details,
+                            pin_hash // Save the newly generated PIN
+                        });
 
-                if (uhid) {
-                    const existingUhidMatch = existingByUhid.get(uhid);
-                    if (existingUhidMatch) {
-                        const sameName = normalizePatientName(existingUhidMatch.name).toLowerCase() === name.toLowerCase();
-                        const samePhone = phonesMatch(existingUhidMatch.mobile, cleanMobile);
-                        if (sameName && samePhone) {
-                            alreadyImported++;
-                        } else {
-                            pushFailure(
-                                `PatientId "${uhid}" conflicts with existing OP Desk patient "${existingUhidMatch.name}" (${existingUhidMatch.mobile}) — flagged for review`,
-                            );
+                    let data: any = null;
+                    let error: any = null;
+                    for (let attempt = 0; attempt < (autoGenerateUhid ? 4 : 1); attempt++) {
+                        const res = await supabase.from('opdesk_sakhi_clinic_patients').insert(buildPayload(uhid)).select().single();
+                        if (!res.error) {
+                            data = res.data;
+                            error = null;
+                            break;
                         }
-                        continue;
-                    }
-
-                    const samePersonOtherUhid = phoneCandidates.find(
-                        (p) => normalizePatientName(p.name).toLowerCase() === name.toLowerCase() && p.uhid !== uhid,
-                    );
-                    if (samePersonOtherUhid) {
-                        pushFailure(
-                            `Conflicts with existing OP Desk patient "${samePersonOtherUhid.name}" (PatientId: ${samePersonOtherUhid.uhid}) matching name and phone under a different PatientId "${uhid}"`,
-                        );
-                        continue;
-                    }
-                } else {
-                    const mobileNameKey = `${last10 || cleanMobile}|${name.toLowerCase()}`;
-                    const existingExact = phoneCandidates.find(
-                        (p) => normalizePatientName(p.name).toLowerCase() === name.toLowerCase(),
-                    );
-                    if (existingExact || seenMobileNameInBatch.has(mobileNameKey)) {
-                        alreadyImported++;
-                        continue;
-                    }
-                    seenMobileNameInBatch.add(mobileNameKey);
-                }
-
-                let assigned_doctor_id: string | undefined = undefined;
-                const explicitDoctorId = tv(rawRow.assigned_doctor_id);
-                if (explicitDoctorId && this.utils.isUuid(String(explicitDoctorId))) {
-                    assigned_doctor_id = String(explicitDoctorId);
-                } else {
-                    const docName = tv(rawRow.treatment_doctor);
-                    if (docName) {
-                        const matched = doctorByName.get(normalizeDoctorKey(String(docName)));
-                        if (matched) assigned_doctor_id = matched;
-                    }
-                }
-
-                const rawExtra = rawRow.extra_details;
-                const extra_details =
-                    rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra) ? { ...rawExtra } : {};
-                if (externalPatientId && !extra_details.external_patient_id) {
-                    extra_details.external_patient_id = externalPatientId;
-                }
-
-                const needsGeneratedUhid = !uhid;
-                const payload = this.utils.sanitizePayload({
-                    clinic_id,
-                    uhid: needsGeneratedUhid ? '__PENDING_UHID__' : uhid,
-                    lead_id: tv(rawRow.lead_id),
-                    name,
-                    relation: tv(rawRow.relation),
-                    marital_status: tv(rawRow.marital_status) ?? tv(rawRow.maritalStatus) ?? null,
-                    gender: tv(rawRow.gender) || null,
-                    dob: dobCheck.date,
-                    age: ageCheck.age,
-                    blood_group: tv(rawRow.blood_group) ?? tv(rawRow.bloodGroup),
-                    aadhar: tv(rawRow.aadhar),
-                    mobile: cleanMobile,
-                    email: tv(rawRow.email),
-                    house: tv(rawRow.house),
-                    street: tv(rawRow.street) ?? tv(rawRow.address),
-                    area: tv(rawRow.area),
-                    city: tv(rawRow.city),
-                    district: tv(rawRow.district),
-                    state: tv(rawRow.state),
-                    postal_code: tv(rawRow.postal_code) ?? tv(rawRow.postalCode),
-                    location: tv(rawRow.location),
-                    emergency_contact_name: tv(rawRow.emergency_contact_name),
-                    emergency_contact_phone: tv(rawRow.emergency_contact_phone),
-                    emergency_contact_relation: tv(rawRow.emergency_contact_relation),
-                    assigned_doctor_id,
-                    referral_doctor: tv(rawRow.referral_doctor) ?? tv(rawRow.referralDoctor),
-                    registration_date,
-                    status: tv(rawRow.status) ? String(tv(rawRow.status)).trim() : 'Active',
-                    specialty: tv(rawRow.specialty) ? String(tv(rawRow.specialty)).trim() : 'general',
-                    extra_details,
-                });
-
-                validRowsToInsert.push({ row: rowNum, needsGeneratedUhid, externalPatientId, payload });
-            }
-
-            // Allocate concurrency-safe internal UHIDs for rows requiring auto-generation
-            const allocateMissingUhids = async (items: typeof validRowsToInsert) => {
-                const needCount = items.filter((it) => it.needsGeneratedUhid).length;
-                if (needCount === 0) return;
-                const generated = await this.utils.allocateUhidBatch(supabase, needCount);
-                let gIdx = 0;
-                for (const it of items) {
-                    if (it.needsGeneratedUhid) {
-                        it.payload.uhid = generated[gIdx++];
-                    }
-                }
-            };
-
-            await allocateMissingUhids(validRowsToInsert);
-
-            // 6. Batch insert with UHID collision retry and row-level fallback if a DB constraint trips
-            let inserted = 0;
-            if (validRowsToInsert.length > 0) {
-                let batchErr: any = null;
-                for (let attempt = 0; attempt < 5; attempt++) {
-                    const res = await supabase
-                        .from('opdesk_sakhi_clinic_patients')
-                        .insert(validRowsToInsert.map((item) => item.payload));
-                    if (!res.error) {
-                        batchErr = null;
-                        inserted = validRowsToInsert.length;
+                        error = res.error;
+                        if (autoGenerateUhid && this.utils.isUhidUniqueViolation(res.error) && attempt < 3) {
+                            uhid = await this.utils.generateUhid(supabase);
+                            continue;
+                        }
                         break;
                     }
-                    batchErr = res.error;
-                    if (this.utils.isUhidUniqueViolation(res.error) && validRowsToInsert.some((it) => it.needsGeneratedUhid) && attempt < 4) {
-                        await allocateMissingUhids(validRowsToInsert);
-                        continue;
+                    if (error) throw error;
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_CREATED, new PatientEvent(
+                        clinic_id, actor_id, data.id, { action: 'create_patient' }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, data, generatedPin: rawPin };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    // Handle DB unique constraint violation gracefully (uq_clinic_patient_mobile)
+                    // This fires when the DB-level UNIQUE(clinic_id, mobile) constraint hasn't been dropped yet.
+                    if (error?.code === '23505') {
+                        this.logger.warn('DB unique constraint hit on mobile — constraint needs to be dropped for family member support', { clinic_id, mobile: body?.mobile || body?.phone });
+                        throw new HttpException({ success: false, error: 'A patient with this mobile number already exists. To register family members with the same number, the database constraint must be updated.' }, HttpStatus.CONFLICT);
                     }
-                    break;
+                    this.logger.error('POST /api/patients', error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Post('bulk')
+            async bulkCreate(@Body() body: any) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) {
+                    throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
                 }
 
-                if (batchErr) {
-                    this.logger.warn(`Bulk patient batch insert hit error (${batchErr.message}); falling back to row-by-row`);
-                    for (const item of validRowsToInsert) {
-                        let rowErr: any = null;
-                        for (let attempt = 0; attempt < (item.needsGeneratedUhid ? 4 : 1); attempt++) {
+                const rows = body?.rows;
+                if (!Array.isArray(rows)) {
+                    throw new HttpException({ success: false, error: 'rows must be an array' }, HttpStatus.BAD_REQUEST);
+                }
+                if (rows.length > 500) {
+                    throw new HttpException({ success: false, error: 'Batch size cannot exceed 500 rows per request' }, HttpStatus.BAD_REQUEST);
+                }
+                if (rows.length === 0) {
+                    return { success: true, data: { inserted: 0, alreadyImported: 0, failed: 0, failures: [] } };
+                }
+
+                const supabase = this.supabaseService.getClient();
+                const tv = this.utils.toValue.bind(this.utils);
+
+                try {
+                    const forceGenerateUhid = body?.generate_uhid === true;
+
+                    // 1. Pre-collect batch UHIDs (only when explicitly supplied) and phone lookup variants for bounded DB dedup
+                    const batchUhids = new Set<string>();
+                    const batchMobileVariants = new Set<string>();
+                    for (const row of rows) {
+                        const rawUhid = !forceGenerateUhid ? tv(row?.uhid) : undefined;
+                        if (rawUhid) batchUhids.add(String(rawUhid).trim());
+                        const rawMobile = tv(row?.mobile) ?? tv(row?.phone);
+                        if (rawMobile) {
+                            const formatted = formatPhoneNumber(String(rawMobile));
+                            if (formatted) {
+                                expandPhoneLookupVariants(formatted).forEach((v) => batchMobileVariants.add(v));
+                            }
+                        }
+                    }
+
+                    // 2. Fetch existing patients in this clinic matching batch UHIDs or phone numbers
+                    const existingByUhid = new Map<string, { id: string; uhid: string; name: string; mobile: string }>();
+                    const existingByMobile = new Map<string, { id: string; uhid: string; name: string; mobile: string }[]>();
+
+                    const addExisting = (p: { id: string; uhid: string; name: string; mobile: string }) => {
+                        if (p.uhid) existingByUhid.set(String(p.uhid).trim(), p);
+                        if (p.mobile) {
+                            const norm = formatPhoneNumber(p.mobile);
+                            const list = existingByMobile.get(norm) || [];
+                            if (!list.some((item) => item.id === p.id)) {
+                                list.push(p);
+                                existingByMobile.set(norm, list);
+                            }
+                            const digits = norm.replace(/\D/g, '');
+                            if (digits.length >= 10) {
+                                const last10 = digits.slice(-10);
+                                const last10List = existingByMobile.get(last10) || [];
+                                if (!last10List.some((item) => item.id === p.id)) {
+                                    last10List.push(p);
+                                    existingByMobile.set(last10, last10List);
+                                }
+                            }
+                        }
+                    };
+
+                    const fetchExistingByColumn = async (column: 'uhid' | 'mobile', values: string[]) => {
+                        if (values.length === 0) return;
+
+                        // Keep each PostgREST GET URL well below the ~4 KB upstream proxy limit (avoids 502 Bad Gateway)
+                        const MAX_ITEMS_PER_QUERY = 50;
+                        const MAX_ENCODED_CHARS_PER_QUERY = 1200;
+                        const slices: string[][] = [];
+                        let currentSlice: string[] = [];
+                        let currentLen = 0;
+
+                        for (const val of values) {
+                            const encodedLen = encodeURIComponent(val).length + 1;
+                            if (
+                                currentSlice.length > 0 &&
+                                (currentSlice.length >= MAX_ITEMS_PER_QUERY || currentLen + encodedLen > MAX_ENCODED_CHARS_PER_QUERY)
+                            ) {
+                                slices.push(currentSlice);
+                                currentSlice = [];
+                                currentLen = 0;
+                            }
+                            currentSlice.push(val);
+                            currentLen += encodedLen;
+                        }
+                        if (currentSlice.length > 0) {
+                            slices.push(currentSlice);
+                        }
+
+                        const CONCURRENCY = 4;
+                        for (let i = 0; i < slices.length; i += CONCURRENCY) {
+                            const wave = slices.slice(i, i + CONCURRENCY);
+                            const results = await Promise.all(
+                                wave.map((slice) =>
+                                    supabase
+                                        .from('opdesk_sakhi_clinic_patients')
+                                        .select('id, uhid, name, mobile')
+                                        .eq('clinic_id', clinic_id)
+                                        .in(column, slice),
+                                ),
+                            );
+                            for (const { data: rowsChunk, error: chunkErr } of results) {
+                                if (chunkErr) throw chunkErr;
+                                (rowsChunk || []).forEach(addExisting);
+                            }
+                        }
+                    };
+
+                    await fetchExistingByColumn('uhid', Array.from(batchUhids));
+                    await fetchExistingByColumn('mobile', Array.from(batchMobileVariants));
+
+                    // 3. Load clinic staff once to resolve Treatment Doctor names -> assigned_doctor_id UUID
+                    const doctorByName = new Map<string, string | null>();
+                    const { data: staffRows } = await supabase
+                        .from('opdesk_sakhi_clinic_users')
+                        .select('id, first_name, last_name, role')
+                        .eq('clinic_id', clinic_id);
+
+                    for (const s of staffRows || []) {
+                        const fullName = normalizePatientName(`${s.first_name || ''} ${s.last_name || ''}`);
+                        if (!fullName) continue;
+                        const key = normalizeDoctorKey(fullName);
+                        if (!key) continue;
+                        if (doctorByName.has(key)) {
+                            doctorByName.set(key, null); // Ambiguous duplicate doctor name
+                        } else {
+                            doctorByName.set(key, s.id);
+                        }
+                    }
+
+                    // 4. Pre-scan batch for duplicate explicit UHIDs (only when caller explicitly sends internal uhid)
+                    const batchUhidRowNums = new Map<string, number[]>();
+                    const batchPersonGroups = new Map<string, { uhids: Set<string>; rowNums: number[] }>();
+                    if (!forceGenerateUhid) {
+                        for (let idx = 0; idx < rows.length; idx++) {
+                            const rawRow = rows[idx] || {};
+                            const rowNum = typeof rawRow.row === 'number' && rawRow.row > 0 ? rawRow.row : idx + 1;
+                            const rawUhid = tv(rawRow.uhid);
+                            const uhid = rawUhid ? String(rawUhid).trim() : '';
+                            if (!uhid) continue;
+
+                            const uhidList = batchUhidRowNums.get(uhid) || [];
+                            uhidList.push(rowNum);
+                            batchUhidRowNums.set(uhid, uhidList);
+
+                            const rawName = tv(rawRow.name);
+                            const rawMobile = tv(rawRow.mobile) ?? tv(rawRow.phone);
+                            if (rawName && rawMobile && isValidPhoneNumber(String(rawMobile).trim())) {
+                                const cleanMob = formatPhoneNumber(String(rawMobile).trim());
+                                const d = cleanMob.replace(/\D/g, '');
+                                const l10 = d.length >= 10 ? d.slice(-10) : d;
+                                const personKey = `${l10 || cleanMob}|${normalizePatientName(String(rawName)).toLowerCase()}`;
+                                const grp = batchPersonGroups.get(personKey) || { uhids: new Set<string>(), rowNums: [] };
+                                grp.uhids.add(uhid);
+                                grp.rowNums.push(rowNum);
+                                batchPersonGroups.set(personKey, grp);
+                            }
+                        }
+                    }
+
+                    // 5. Validate and classify every row in the batch (every row is accounted for)
+                    const failures: BulkImportFailure[] = [];
+                    const validRowsToInsert: { row: number; needsGeneratedUhid: boolean; externalPatientId?: string; payload: Record<string, any> }[] = [];
+                    const seenMobileNameInBatch = new Set<string>();
+                    let alreadyImported = 0;
+
+                    for (let idx = 0; idx < rows.length; idx++) {
+                        const rawRow = rows[idx] || {};
+                        const rowNum = typeof rawRow.row === 'number' && rawRow.row > 0 ? rawRow.row : idx + 1;
+                        const rawUhid = !forceGenerateUhid ? tv(rawRow.uhid) : undefined;
+                        const uhid = rawUhid ? String(rawUhid).trim() : '';
+                        const externalPatientId = extractExternalPatientId(rawRow);
+                        const rawName = tv(rawRow.name);
+                        const rawMobile = tv(rawRow.mobile) ?? tv(rawRow.phone);
+
+                        const pushFailure = (reason: string) => {
+                            failures.push({
+                                row: rowNum,
+                                patientId: uhid || externalPatientId || '',
+                                name: rawName ? String(rawName) : '',
+                                phone: rawMobile ? String(rawMobile) : '',
+                                reason,
+                            });
+                        };
+
+                        const dupUhidRows = uhid ? batchUhidRowNums.get(uhid) : undefined;
+                        if (dupUhidRows && dupUhidRows.length > 1) {
+                            pushFailure(
+                                `Duplicate PatientId "${uhid}" appears ${dupUhidRows.length} times in batch (rows ${dupUhidRows.join(', ')}) — all matching rows rejected; keep or fix only one`,
+                            );
+                            continue;
+                        }
+
+                        if (!rawName || !rawMobile) {
+                            pushFailure('name and mobile (or phone) are required');
+                            continue;
+                        }
+
+                        const name = normalizePatientName(String(rawName));
+                        const mobileStr = String(rawMobile).trim();
+                        if (!isValidPhoneNumber(mobileStr)) {
+                            pushFailure('Invalid mobile number format. Must be a valid 10-15 digit number.');
+                            continue;
+                        }
+                        const cleanMobile = formatPhoneNumber(mobileStr);
+                        const digits = cleanMobile.replace(/\D/g, '');
+                        const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+
+                        if (uhid) {
+                            const personKey = `${last10 || cleanMobile}|${name.toLowerCase()}`;
+                            const personGroup = batchPersonGroups.get(personKey);
+                            if (personGroup && personGroup.uhids.size > 1) {
+                                pushFailure(
+                                    `Possible duplicate person "${name}" with phone "${cleanMobile}" under multiple PatientIds (${Array.from(personGroup.uhids).join(', ')}) on rows ${personGroup.rowNums.join(', ')} — all matching rows rejected`,
+                                );
+                                continue;
+                            }
+                        }
+
+                        const ageCheck = parsePatientAge(tv(rawRow.age));
+                        if (!ageCheck.valid) {
+                            pushFailure(`Invalid age "${rawRow.age}" (must be an integer between 0 and 120)`);
+                            continue;
+                        }
+
+                        const regDateInput = tv(rawRow.registration_date) ?? tv(rawRow.date);
+                        const regCheck = parseIsoDateOnly(regDateInput);
+                        if (!regCheck.valid) {
+                            pushFailure(`Invalid registration_date "${regDateInput}" (expected YYYY-MM-DD)`);
+                            continue;
+                        }
+                        const registration_date = regCheck.date || new Date().toISOString().slice(0, 10);
+
+                        const dobInput = tv(rawRow.dob);
+                        const dobCheck = parseIsoDateOnly(dobInput);
+                        if (!dobCheck.valid) {
+                            pushFailure(`Invalid dob "${dobInput}" (expected YYYY-MM-DD)`);
+                            continue;
+                        }
+
+                        // Match existing OP Desk patients: explicit uhid path vs auto-generated UHID path (shared mobiles allowed)
+                        const phoneCandidates = [
+                            ...(existingByMobile.get(cleanMobile) || []),
+                            ...(last10 ? existingByMobile.get(last10) || [] : []),
+                        ];
+
+                        if (uhid) {
+                            const existingUhidMatch = existingByUhid.get(uhid);
+                            if (existingUhidMatch) {
+                                const sameName = normalizePatientName(existingUhidMatch.name).toLowerCase() === name.toLowerCase();
+                                const samePhone = phonesMatch(existingUhidMatch.mobile, cleanMobile);
+                                if (sameName && samePhone) {
+                                    alreadyImported++;
+                                } else {
+                                    pushFailure(
+                                        `PatientId "${uhid}" conflicts with existing OP Desk patient "${existingUhidMatch.name}" (${existingUhidMatch.mobile}) — flagged for review`,
+                                    );
+                                }
+                                continue;
+                            }
+
+                            const samePersonOtherUhid = phoneCandidates.find(
+                                (p) => normalizePatientName(p.name).toLowerCase() === name.toLowerCase() && p.uhid !== uhid,
+                            );
+                            if (samePersonOtherUhid) {
+                                pushFailure(
+                                    `Conflicts with existing OP Desk patient "${samePersonOtherUhid.name}" (PatientId: ${samePersonOtherUhid.uhid}) matching name and phone under a different PatientId "${uhid}"`,
+                                );
+                                continue;
+                            }
+                        } else {
+                            const mobileNameKey = `${last10 || cleanMobile}|${name.toLowerCase()}`;
+                            const existingExact = phoneCandidates.find(
+                                (p) => normalizePatientName(p.name).toLowerCase() === name.toLowerCase(),
+                            );
+                            if (existingExact || seenMobileNameInBatch.has(mobileNameKey)) {
+                                alreadyImported++;
+                                continue;
+                            }
+                            seenMobileNameInBatch.add(mobileNameKey);
+                        }
+
+                        let assigned_doctor_id: string | undefined = undefined;
+                        const explicitDoctorId = tv(rawRow.assigned_doctor_id);
+                        if (explicitDoctorId && this.utils.isUuid(String(explicitDoctorId))) {
+                            assigned_doctor_id = String(explicitDoctorId);
+                        } else {
+                            const docName = tv(rawRow.treatment_doctor);
+                            if (docName) {
+                                const matched = doctorByName.get(normalizeDoctorKey(String(docName)));
+                                if (matched) assigned_doctor_id = matched;
+                            }
+                        }
+
+                        const rawExtra = rawRow.extra_details;
+                        const extra_details =
+                            rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra) ? { ...rawExtra } : {};
+                        if (externalPatientId && !extra_details.external_patient_id) {
+                            extra_details.external_patient_id = externalPatientId;
+                        }
+
+                        const needsGeneratedUhid = !uhid;
+                        const payload = this.utils.sanitizePayload({
+                            clinic_id,
+                            uhid: needsGeneratedUhid ? '__PENDING_UHID__' : uhid,
+                            lead_id: tv(rawRow.lead_id),
+                            name,
+                            relation: tv(rawRow.relation),
+                            marital_status: tv(rawRow.marital_status) ?? tv(rawRow.maritalStatus) ?? null,
+                            gender: tv(rawRow.gender) || null,
+                            dob: dobCheck.date,
+                            age: ageCheck.age,
+                            blood_group: tv(rawRow.blood_group) ?? tv(rawRow.bloodGroup),
+                            aadhar: tv(rawRow.aadhar),
+                            mobile: cleanMobile,
+                            email: tv(rawRow.email),
+                            house: tv(rawRow.house),
+                            street: tv(rawRow.street) ?? tv(rawRow.address),
+                            area: tv(rawRow.area),
+                            city: tv(rawRow.city),
+                            district: tv(rawRow.district),
+                            state: tv(rawRow.state),
+                            postal_code: tv(rawRow.postal_code) ?? tv(rawRow.postalCode),
+                            location: tv(rawRow.location),
+                            emergency_contact_name: tv(rawRow.emergency_contact_name),
+                            emergency_contact_phone: tv(rawRow.emergency_contact_phone),
+                            emergency_contact_relation: tv(rawRow.emergency_contact_relation),
+                            assigned_doctor_id,
+                            referral_doctor: tv(rawRow.referral_doctor) ?? tv(rawRow.referralDoctor),
+                            registration_date,
+                            status: tv(rawRow.status) ? String(tv(rawRow.status)).trim() : 'Active',
+                            specialty: tv(rawRow.specialty) ? String(tv(rawRow.specialty)).trim() : 'general',
+                            extra_details,
+                        });
+
+                        validRowsToInsert.push({ row: rowNum, needsGeneratedUhid, externalPatientId, payload });
+                    }
+
+                    // Allocate concurrency-safe internal UHIDs for rows requiring auto-generation
+                    const allocateMissingUhids = async (items: typeof validRowsToInsert) => {
+                        const needCount = items.filter((it) => it.needsGeneratedUhid).length;
+                        if (needCount === 0) return;
+                        const generated = await this.utils.allocateUhidBatch(supabase, needCount);
+                        let gIdx = 0;
+                        for (const it of items) {
+                            if (it.needsGeneratedUhid) {
+                                it.payload.uhid = generated[gIdx++];
+                            }
+                        }
+                    };
+
+                    await allocateMissingUhids(validRowsToInsert);
+
+                    // 6. Batch insert with UHID collision retry and row-level fallback if a DB constraint trips
+                    let inserted = 0;
+                    if (validRowsToInsert.length > 0) {
+                        let batchErr: any = null;
+                        for (let attempt = 0; attempt < 5; attempt++) {
                             const res = await supabase
                                 .from('opdesk_sakhi_clinic_patients')
-                                .insert(item.payload);
+                                .insert(validRowsToInsert.map((item) => item.payload));
                             if (!res.error) {
-                                rowErr = null;
-                                inserted++;
+                                batchErr = null;
+                                inserted = validRowsToInsert.length;
                                 break;
                             }
-                            rowErr = res.error;
-                            if (item.needsGeneratedUhid && this.utils.isUhidUniqueViolation(res.error) && attempt < 3) {
-                                item.payload.uhid = await this.utils.generateUhid(supabase);
+                            batchErr = res.error;
+                            if (this.utils.isUhidUniqueViolation(res.error) && validRowsToInsert.some((it) => it.needsGeneratedUhid) && attempt < 4) {
+                                await allocateMissingUhids(validRowsToInsert);
                                 continue;
                             }
                             break;
                         }
 
-                        if (rowErr) {
-                            const reason =
-                                rowErr.code === '23505'
-                                    ? 'Database unique constraint conflict (duplicate PatientId in clinic)'
-                                    : rowErr.message;
-                            failures.push({
-                                row: item.row,
-                                patientId: item.externalPatientId || item.payload.uhid || '',
-                                name: item.payload.name || '',
-                                phone: item.payload.mobile || '',
-                                reason,
-                            });
+                        if (batchErr) {
+                            this.logger.warn(`Bulk patient batch insert hit error (${batchErr.message}); falling back to row-by-row`);
+                            for (const item of validRowsToInsert) {
+                                let rowErr: any = null;
+                                for (let attempt = 0; attempt < (item.needsGeneratedUhid ? 4 : 1); attempt++) {
+                                    const res = await supabase
+                                        .from('opdesk_sakhi_clinic_patients')
+                                        .insert(item.payload);
+                                    if (!res.error) {
+                                        rowErr = null;
+                                        inserted++;
+                                        break;
+                                    }
+                                    rowErr = res.error;
+                                    if (item.needsGeneratedUhid && this.utils.isUhidUniqueViolation(res.error) && attempt < 3) {
+                                        item.payload.uhid = await this.utils.generateUhid(supabase);
+                                        continue;
+                                    }
+                                    break;
+                                }
+
+                                if (rowErr) {
+                                    const reason =
+                                        rowErr.code === '23505'
+                                            ? 'Database unique constraint conflict (duplicate PatientId in clinic)'
+                                            : rowErr.message;
+                                    failures.push({
+                                        row: item.row,
+                                        patientId: item.externalPatientId || item.payload.uhid || '',
+                                        name: item.payload.name || '',
+                                        phone: item.payload.mobile || '',
+                                        reason,
+                                    });
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            if (inserted > 0) {
-                try {
-                    const actor_id = TenantContext.getUserId();
-                    await this.eventsQueue.add(
-                        DFO_EVENTS.PATIENT_BULK_IMPORTED,
-                        new PatientEvent(clinic_id, actor_id, 'bulk_import', {
-                            action: 'bulk_import_patients',
+                    if (inserted > 0) {
+                        try {
+                            const actor_id = TenantContext.getUserId();
+                            await this.eventsQueue.add(
+                                DFO_EVENTS.PATIENT_BULK_IMPORTED,
+                                new PatientEvent(clinic_id, actor_id, 'bulk_import', {
+                                    action: 'bulk_import_patients',
+                                    inserted,
+                                    alreadyImported,
+                                    failed: failures.length,
+                                }),
+                                { attempts: 5, backoff: { type: 'exponential', delay: 1000 } },
+                            );
+                        } catch (queueErr: any) {
+                            this.logger.warn(`Audit event enqueue failed after committing ${inserted} patients: ${queueErr?.message || queueErr}`);
+                        }
+                    }
+
+                    return {
+                        success: true,
+                        data: {
                             inserted,
                             alreadyImported,
                             failed: failures.length,
-                        }),
-                        { attempts: 5, backoff: { type: 'exponential', delay: 1000 } },
-                    );
-                } catch (queueErr: any) {
-                    this.logger.warn(`Audit event enqueue failed after committing ${inserted} patients: ${queueErr?.message || queueErr}`);
-                }
-            }
-
-            return {
-                success: true,
-                data: {
-                    inserted,
-                    alreadyImported,
-                    failed: failures.length,
-                    failures,
-                },
-            };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error('POST /api/v1/clinics/patients/bulk', error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Get(':id')
-    async getById(@Param('id') id: string) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients').select('*').eq('id', id).eq('clinic_id', clinic_id).single();
-            if (error?.code === 'PGRST116' || !data) throw new HttpException({ success: false, error: 'Patient not found' }, HttpStatus.NOT_FOUND);
-            if (error) throw error;
-
-            const { data: abhaData, error: abhaError } = await supabase
-                .from('opdesk_patient_abha')
-                .select('abha_number, abha_address, verification_status, is_active, verified_at')
-                .eq('patient_id', id)
-                .eq('is_active', true)
-                .single();
-
-            data.abha = (!abhaError && abhaData) ? abhaData : null;
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`GET /api/patients/${id}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Get(':id/dashboard-metrics')
-    async getPatientDashboardData(@Param('id') id: string) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        const supabase = this.supabaseService.getClient();
-
-        try {
-            // Fire all 4 requests in parallel to minimize latency
-            const [vitalsRes, allergiesRes, historyRes, treatmentsRes] = await Promise.all([
-                supabase.from('opdesk_sakhi_clinic_patient_vitals')
-                    .select('vital_type, vital_value, recorded_at')
-                    .eq('patient_id', id)
-                    .order('recorded_at', { ascending: false }).limit(100),
-                supabase.from('opdesk_sakhi_clinic_allergies')
-                    .select('allergy_name, severity')
-                    .eq('patient_id', id).eq('clinic_id', clinic_id),
-                supabase.from('opdesk_sakhi_clinic_medical_history')
-                    .select('condition_name, status')
-                    .eq('patient_id', id).eq('clinic_id', clinic_id),
-                supabase.from('opdesk_sakhi_clinic_treatments')
-                    .select('treatment_name, status')
-                    .eq('patient_id', id).eq('clinic_id', clinic_id)
-                    .in('status', ['PLANNED', 'IN_PROGRESS'])
-            ]);
-
-            // Data Handling & Empty Fallbacks
-            return {
-                success: true,
-                data: {
-                    vitals: vitalsRes.data?.length ? vitalsRes.data : [{ vital_type: 'System', vital_value: 'No Vitals Logged' }],
-                    allergies: allergiesRes.data?.length ? allergiesRes.data : [{ allergy_name: 'No Known Allergies [NKA]' }],
-                    medicalHistory: historyRes.data?.length ? historyRes.data : [{ condition_name: 'No Prior Medical History' }],
-                    ongoingTreatments: treatmentsRes.data?.length ? treatmentsRes.data : [{ treatment_name: 'No Active Treatments' }]
-                }
-            };
-        } catch (error: any) {
-            this.logger.error(`GET /api/patients/${id}/dashboard-metrics`, error);
-            throw new HttpException('Parallel Fetch Failed', HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post(':id/vitals')
-    @Permissions('can_view_patients')
-    async addVitals(@Param('id') id: string, @Body() body: any) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const items = Array.isArray(body) 
-                ? body 
-                : (Array.isArray(body?.vitals) ? body.vitals : [body]);
-
-            const validPayloads = items
-                .map((item: any) => {
-                    const vitalType = item?.vital_type ?? item?.type;
-                    const vitalValue = item?.vital_value ?? item?.value;
-                    if (!vitalType || vitalValue === undefined || vitalValue === null || String(vitalValue).trim() === '') {
-                        return null;
-                    }
-                    return {
-                        patient_id: id,
-                        clinic_id: clinic_id,
-                        appointment_id: item.appointment_id || body?.appointment_id || null,
-                        vital_type: vitalType,
-                        vital_value: String(vitalValue),
-                        recorded_at: item.recorded_at || body?.recorded_at || new Date().toISOString()
+                            failures,
+                        },
                     };
-                })
-                .filter(Boolean);
-
-            if (validPayloads.length === 0) {
-                throw new HttpException({ success: false, error: 'vital_type and value are required' }, HttpStatus.BAD_REQUEST);
-            }
-
-            const { data, error } = await supabase
-                .from('opdesk_sakhi_clinic_patient_vitals')
-                .insert(validPayloads)
-                .select();
-                
-            if (error) throw error;
-
-            // Audit Log
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id,
-                TenantContext.getUserId(),
-                id,
-                { action: 'add_vitals', count: validPayloads.length }
-            ));
-
-            return { success: true, data: Array.isArray(body) || Array.isArray(body?.vitals) ? data : data?.[0] };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`POST /api/patients/${id}/vitals`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Delete(':id/vitals/:vitalId')
-    @Permissions('can_view_patients')
-    async deleteVitals(@Param('id') id: string, @Param('vitalId') vitalId: string) {
-        if (!this.utils.isUuid(id) || !this.utils.isUuid(vitalId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { error } = await supabase.from('opdesk_sakhi_clinic_patient_vitals')
-                .delete()
-                .eq('id', vitalId)
-                .eq('patient_id', id); // Vitals table does not have clinic_id, isolated via patient_id which belongs to clinic
-            if (error) throw error;
-
-            // Audit Log
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id,
-                TenantContext.getUserId(),
-                id,
-                { action: 'delete_vital', vital_id: vitalId }
-            ));
-
-            return { success: true, message: 'Vitals record deleted' };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`DELETE /api/patients/${id}/vitals/${vitalId}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post(':id/allergies')
-    @Permissions('can_view_patients')
-    async addAllergy(@Param('id') id: string, @Body() body: any) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            if (!body?.allergy_name) {
-                throw new HttpException({ success: false, error: 'allergy_name is required' }, HttpStatus.BAD_REQUEST);
-            }
-
-            const payload = {
-                patient_id: id,
-                clinic_id,
-                appointment_id: body.appointment_id || null,
-                allergy_name: body.allergy_name,
-                severity: body.severity || 'MEDIUM',
-                reaction: body.reaction || null
-            };
-
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_allergies').insert(payload).select().single();
-            if (error) throw error;
-
-            // Audit Log
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id,
-                TenantContext.getUserId(),
-                id,
-                { action: 'add_allergy', allergy_name: body.allergy_name }
-            ));
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`POST /api/patients/${id}/allergies`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Patch(':id/allergies/:allergyId')
-    @Permissions('can_view_patients')
-    async updateAllergy(@Param('id') id: string, @Param('allergyId') allergyId: string, @Body() body: any) {
-        if (!this.utils.isUuid(id) || !this.utils.isUuid(allergyId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const updates: any = {};
-            if (body.severity) updates.severity = body.severity;
-            if (body.reaction !== undefined) updates.reaction = body.reaction;
-
-            if (Object.keys(updates).length === 0) {
-                return { success: true, message: 'No updates provided' };
-            }
-
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_allergies')
-                .update(updates)
-                .eq('id', allergyId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .select().single();
-            if (error) throw error;
-
-            // Audit Log
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id,
-                TenantContext.getUserId(),
-                id,
-                { action: 'update_allergy', allergy_id: allergyId, severity: body.severity }
-            ));
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`PATCH /api/patients/${id}/allergies/${allergyId}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Delete(':id/allergies/:allergyId')
-    @Permissions('can_view_patients')
-    async deleteAllergy(@Param('id') id: string, @Param('allergyId') allergyId: string) {
-        if (!this.utils.isUuid(id) || !this.utils.isUuid(allergyId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { error } = await supabase.from('opdesk_sakhi_clinic_allergies')
-                .delete()
-                .eq('id', allergyId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id);
-            if (error) throw error;
-
-            // Audit Log
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id,
-                TenantContext.getUserId(),
-                id,
-                { action: 'delete_allergy', allergy_id: allergyId }
-            ));
-
-            return { success: true, message: 'Allergy deleted' };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`DELETE /api/patients/${id}/allergies/${allergyId}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post(':id/medical-history')
-    @Permissions('can_view_patients')
-    async addMedicalHistory(@Param('id') id: string, @Body() body: any) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            if (!body?.condition_name) {
-                throw new HttpException({ success: false, error: 'condition_name is required' }, HttpStatus.BAD_REQUEST);
-            }
-
-            // Check for duplicate active conditions
-            const { data: existingConditions } = await supabase.from('opdesk_sakhi_clinic_medical_history')
-                .select('id')
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .eq('condition_name', body.condition_name)
-                .eq('status', 'ACTIVE');
-
-            if (existingConditions && existingConditions.length > 0) {
-                return { success: true, message: 'Patient already has an active condition with this name', data: existingConditions[0] };
-            }
-
-            const payload = {
-                patient_id: id,
-                clinic_id,
-                appointment_id: body.appointment_id || null,
-                condition_name: body.condition_name,
-                status: body.status || 'ACTIVE',
-                diagnosis_date: body.diagnosis_date || null
-            };
-
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_medical_history').insert(payload).select().single();
-            if (error) throw error;
-
-            // Audit Log
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id,
-                TenantContext.getUserId(),
-                id,
-                { action: 'add_medical_history', condition_name: body.condition_name }
-            ));
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`POST /api/patients/${id}/medical-history`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Delete(':id/medical-history/:historyId')
-    @Permissions('can_view_patients')
-    async deleteMedicalHistory(@Param('id') id: string, @Param('historyId') historyId: string) {
-        if (!this.utils.isUuid(id) || !this.utils.isUuid(historyId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { error } = await supabase.from('opdesk_sakhi_clinic_medical_history')
-                .delete()
-                .eq('id', historyId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id);
-            if (error) throw error;
-
-            // Audit Log
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id,
-                TenantContext.getUserId(),
-                id,
-                { action: 'delete_medical_history', history_id: historyId }
-            ));
-
-            return { success: true, message: 'Medical history deleted' };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`DELETE /api/patients/${id}/medical-history/${historyId}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Patch(':id/medical-history/:historyId/resolve')
-    @Permissions('can_view_patients')
-    async resolveMedicalHistory(@Param('id') id: string, @Param('historyId') historyId: string) {
-        if (!this.utils.isUuid(id) || !this.utils.isUuid(historyId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_medical_history')
-                .update({ status: 'RESOLVED' })
-                .eq('id', historyId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .select().single();
-            if (error) throw error;
-
-            // Audit Log
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id,
-                TenantContext.getUserId(),
-                id,
-                { action: 'resolve_medical_history', history_id: historyId }
-            ));
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`PATCH /api/patients/${id}/medical-history/${historyId}/resolve`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Get(':id/timeline')
-    async getTimeline(
-        @Param('id') id: string,
-        @Query('page') page = '1',
-        @Query('limit') limit = '20',
-        @Query('types') types?: string
-    ) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const pageNum = parseInt(page, 10) || 1;
-            const limitNum = parseInt(limit, 10) || 20;
-            const from = (pageNum - 1) * limitNum;
-            const to = from + limitNum - 1;
-
-            let query = supabase.from('opdesk_sakhi_clinic_patient_timeline_view').select('*', { count: 'exact' })
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id);
-
-            if (types) {
-                const typeArray = types.split(',').map(t => t.trim().toUpperCase());
-                if (typeArray.length > 0) {
-                    query = query.in('event_type', typeArray);
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error('POST /api/v1/clinics/patients/bulk', error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
                 }
             }
 
-            const { data, count, error } = await query
-                .order('event_date', { ascending: false })
-                .range(from, to);
+            @Get(':id')
+            async getById(@Param('id') id: string) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
-            if (error) throw error;
-            return { success: true, data: data ?? [], pagination: { page: pageNum, limit: limitNum, total: count ?? 0 } };
-        } catch (error: any) {
-            this.logger.error(`GET /api/patients/${id}/timeline`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients').select('*').eq('id', id).in('clinic_id', orgClinicIds).single();
+                    if (error?.code === 'PGRST116' || !data) throw new HttpException({ success: false, error: 'Patient not found' }, HttpStatus.NOT_FOUND);
+                    if (error) throw error;
 
-    @Patch(':id')
-    @Permissions('can_manage_schedule')
-    async update(@Param('id') id: string, @Body() body: any) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+                    const { data: abhaData, error: abhaError } = await supabase
+                        .from('opdesk_patient_abha')
+                        .select('abha_number, abha_address, verification_status, is_active, verified_at')
+                        .eq('patient_id', id)
+                        .eq('is_active', true)
+                        .single();
 
-        const supabase = this.supabaseService.getClient();
-        const tv = this.utils.toValue.bind(this.utils);
-        try {
-            const mobile = tv(body.mobile) ?? tv(body.phone);
-            const updatedName = tv(body.name);
+                    data.abha = (!abhaError && abhaData) ? abhaData : null;
 
-            // If both name and mobile are being set, check for exact duplicates (same name + same mobile)
-            // to prevent accidentally creating a carbon-copy patient via update.
-            if (mobile && updatedName) {
-                const normalizedName = String(updatedName).trim().replace(/\s+/g, ' ');
-                const { data: dupeCheck } = await supabase
-                    .from('opdesk_sakhi_clinic_patients').select('id').eq('clinic_id', clinic_id).eq('mobile', mobile).ilike('name', normalizedName).neq('id', id).limit(1);
-                if (dupeCheck && dupeCheck.length > 0) {
-                    throw new HttpException({ success: false, error: 'Another patient with this exact name and mobile number already exists' }, HttpStatus.CONFLICT);
-                }
-            }
-            const sanitized = this.utils.sanitizePayload({
-                lead_id: tv(body.lead_id), name: tv(body.name), mobile,
-                relation: tv(body.relation), marital_status: tv(body.marital_status) ?? tv(body.maritalStatus),
-                gender: tv(body.gender), dob: tv(body.dob), age: tv(body.age),
-                blood_group: tv(body.blood_group) ?? tv(body.bloodGroup), aadhar: tv(body.aadhar),
-                email: tv(body.email), house: tv(body.house), street: tv(body.street) ?? tv(body.address),
-                area: tv(body.area), city: tv(body.city), district: tv(body.district), state: tv(body.state),
-                postal_code: tv(body.postal_code) ?? tv(body.postalCode),
-                location: tv(body.location),
-                emergency_contact_name: tv(body.emergency_contact_name),
-                emergency_contact_phone: tv(body.emergency_contact_phone),
-                emergency_contact_relation: tv(body.emergency_contact_relation),
-                assigned_doctor_id: tv(body.assigned_doctor_id),
-                referral_doctor: tv(body.referral_doctor) ?? tv(body.referralDoctor),
-                registration_date: tv(body.registration_date) ?? tv(body.date), status: tv(body.status),
-            });
-            delete (sanitized as any).id;
-            delete (sanitized as any).uhid;
-            delete (sanitized as any).created_at;
-            delete (sanitized as any).clinic_id; // don't allow changing clinic_id
-
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients').update(sanitized).eq('id', id).eq('clinic_id', clinic_id).select().single();
-            if (error?.code === 'PGRST116') throw new HttpException({ success: false, error: 'Patient not found' }, HttpStatus.NOT_FOUND);
-            if (error) throw error;
-
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'update_patient' }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            // Handle DB unique constraint violation gracefully
-            if (error?.code === '23505') {
-                this.logger.warn('DB unique constraint hit on mobile update — constraint needs to be dropped for family member support', { clinic_id, id });
-                throw new HttpException({ success: false, error: 'A patient with this mobile number already exists. To allow shared numbers, the database constraint must be updated.' }, HttpStatus.CONFLICT);
-            }
-            this.logger.error(`PATCH /api/patients/${id}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Get(':id/appointments')
-    async getPatientAppointments(@Param('id') id: string) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_appointments').select('*').eq('patient_id', id).eq('clinic_id', clinic_id).order('appointment_date', { ascending: false });
-            if (error) throw error;
-            return { success: true, data };
-        } catch (error: any) {
-            this.logger.error(`GET /api/patients/${id}/appointments`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Get(':id/clinical-notes')
-    async getClinicalNotes(@Param('id') id: string) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_patient_notes').select('id, patient_id, author_id, note, created_at').eq('patient_id', id).eq('clinic_id', clinic_id).order('created_at', { ascending: false });
-            if (error) throw error;
-            return { success: true, data: data ?? [] };
-        } catch (error: any) {
-            this.logger.error(`GET /api/patients/${id}/clinical-notes`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post(':id/clinical-notes')
-    @Permissions('can_write_clinical_notes')
-    async createClinicalNote(@Param('id') id: string, @Body() body: any) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            if (!body?.note) throw new HttpException({ success: false, error: 'note is required' }, HttpStatus.BAD_REQUEST);
-            const payload = this.utils.sanitizePayload({ clinic_id, patient_id: id, author_id: this.utils.isUuid(body?.doctor_id) ? body.doctor_id : null, note: body.note });
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_patient_notes').insert(payload).select().single();
-            if (error) throw error;
-
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_NOTE_CREATED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'create_clinical_note', note_id: data.id }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`POST /api/patients/${id}/clinical-notes`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Get(':id/notes')
-    async getNotes(@Param('id') id: string) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes').select('*').eq('patient_id', id).eq('clinic_id', clinic_id).order('created_at', { ascending: false });
-            if (error) throw error;
-            return { success: true, data };
-        } catch (error: any) {
-            this.logger.error(`GET /api/patients/${id}/notes`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post(':id/notes')
-    @Permissions('can_write_clinical_notes')
-    async createNote(@Param('id') id: string, @Body() body: any) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            if (!body?.doctor_id) throw new HttpException({ success: false, error: 'doctor_id is required' }, HttpStatus.BAD_REQUEST);
-            const payload = this.utils.sanitizePayload({ clinic_id, patient_id: id, doctor_id: body.doctor_id, appointment_id: body.appointment_id, subjective: body.subjective, objective: body.objective, assessment: body.assessment, plan: body.plan });
-            const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes').insert(payload).select().single();
-            if (error) throw error;
-
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_NOTE_CREATED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'create_structured_note', note_id: data.id }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`POST /api/patients/${id}/notes`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Put(':id/notes/:noteId')
-    @Permissions('can_write_clinical_notes')
-    async updateNote(@Param('id') id: string, @Param('noteId') noteId: string, @Body() body: any) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const actor_id = TenantContext.getUserId();
-
-            // Fetch original note for compliance checks
-            const { data: originalNote, error: fetchError } = await supabase.from('opdesk_sakhi_clinical_notes')
-                .select('doctor_id, created_at')
-                .eq('id', noteId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .single();
-
-            if (fetchError || !originalNote) {
-                throw new HttpException({ success: false, error: 'Note not found' }, HttpStatus.NOT_FOUND);
-            }
-
-            // Auth Check
-            if (originalNote.doctor_id !== actor_id) {
-                throw new HttpException({ success: false, error: 'Unauthorized to edit this note' }, HttpStatus.FORBIDDEN);
-            }
-
-            // Time Limit Check (48 hours)
-            const hoursSinceCreation = (new Date().getTime() - new Date(originalNote.created_at).getTime()) / (1000 * 60 * 60);
-            if (hoursSinceCreation > 48) {
-                throw new HttpException({ success: false, error: 'Note is locked and cannot be edited after 48 hours' }, HttpStatus.FORBIDDEN);
-            }
-
-            const payload = this.utils.sanitizePayload({ subjective: body.subjective, objective: body.objective, assessment: body.assessment, plan: body.plan, updated_at: new Date().toISOString() });
-
-            const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes')
-                .update(payload)
-                .eq('id', noteId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .select().single();
-            if (error) throw error;
-
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_NOTE_UPDATED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'update_structured_note', note_id: noteId }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`PUT /api/patients/${id}/notes/${noteId}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Delete(':id/notes/:noteId')
-    @Permissions('can_write_clinical_notes')
-    async deleteNote(@Param('id') id: string, @Param('noteId') noteId: string) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const actor_id = TenantContext.getUserId();
-
-            // Fetch original note for auth check
-            const { data: originalNote, error: fetchError } = await supabase.from('opdesk_sakhi_clinical_notes')
-                .select('doctor_id')
-                .eq('id', noteId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .single();
-
-            if (fetchError || !originalNote) {
-                throw new HttpException({ success: false, error: 'Note not found' }, HttpStatus.NOT_FOUND);
-            }
-
-            // Auth Check
-            if (originalNote.doctor_id !== actor_id) {
-                throw new HttpException({ success: false, error: 'Unauthorized to delete this note' }, HttpStatus.FORBIDDEN);
-            }
-
-            // Soft delete
-            const { error } = await supabase.from('opdesk_sakhi_clinical_notes')
-                .update({ status: 'DELETED', updated_at: new Date().toISOString() })
-                .eq('id', noteId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id);
-            if (error) throw error;
-
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_NOTE_DELETED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'delete_structured_note', note_id: noteId }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return { success: true };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`DELETE /api/patients/${id}/notes/${noteId}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Get(':id/treatments')
-    async getTreatments(@Param('id') id: string) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments')
-                .select('*')
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .order('created_at', { ascending: false });
-            if (error) throw error;
-            return { success: true, data };
-        } catch (error: any) {
-            this.logger.error(`GET /api/patients/${id}/treatments`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post(':id/treatments')
-    @Permissions('can_write_clinical_notes')
-    async createTreatment(@Param('id') id: string, @Body() body: any) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            if (!body?.treatment_name) throw new HttpException({ success: false, error: 'treatment_name is required' }, HttpStatus.BAD_REQUEST);
-
-            // Parent Validation
-            if (this.utils.isUuid(body.parent_treatment_id)) {
-                const { data: parent, error: parentError } = await supabase.from('opdesk_sakhi_clinic_treatments')
-                    .select('id')
-                    .eq('id', body.parent_treatment_id)
-                    .eq('patient_id', id)
-                    .eq('clinic_id', clinic_id)
-                    .single();
-
-                if (parentError || !parent) {
-                    throw new HttpException({ success: false, error: 'Invalid parent_treatment_id: Treatment not found or belongs to another patient' }, HttpStatus.BAD_REQUEST);
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`GET /api/patients/${id}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
                 }
             }
 
-            const payload = this.utils.sanitizePayload({
-                clinic_id,
-                patient_id: id,
-                doctor_id: this.utils.isUuid(body.doctor_id) ? body.doctor_id : null,
-                treatment_name: body.treatment_name,
-                description: body.description,
-                status: body.status || 'PLANNED',
-                cost: body.cost || null,
-                parent_treatment_id: this.utils.isUuid(body.parent_treatment_id) ? body.parent_treatment_id : null
-            });
+            @Get(':id/dashboard-metrics')
+            async getPatientDashboardData(@Param('id') id: string) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                const supabase = this.supabaseService.getClient();
 
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments').insert(payload).select().single();
-            if (error) throw error;
+                try {
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    // Fire all 4 requests in parallel to minimize latency (scoped to same organization)
+                    const [vitalsRes, allergiesRes, historyRes, treatmentsRes] = await Promise.all([
+                        supabase.from('opdesk_sakhi_clinic_patient_vitals')
+                            .select('vital_type, vital_value, recorded_at, clinic_id')
+                            .eq('patient_id', id).in('clinic_id', orgClinicIds)
+                            .order('recorded_at', { ascending: false }).limit(100),
+                        supabase.from('opdesk_sakhi_clinic_allergies')
+                            .select('allergy_name, severity, clinic_id')
+                            .eq('patient_id', id).in('clinic_id', orgClinicIds),
+                        supabase.from('opdesk_sakhi_clinic_medical_history')
+                            .select('condition_name, status, clinic_id')
+                            .eq('patient_id', id).in('clinic_id', orgClinicIds),
+                        supabase.from('opdesk_sakhi_clinic_treatments')
+                            .select('id, treatment_name, description, status, clinic_id, parent_treatment_id')
+                            .eq('patient_id', id).in('clinic_id', orgClinicIds)
+                            .in('status', ['PLANNED', 'IN_PROGRESS'])
+                    ]);
 
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.TREATMENT_CREATED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'create_treatment', treatment_id: data.id }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`POST /api/patients/${id}/treatments`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Put(':id/treatments/:treatmentId')
-    @Permissions('can_write_clinical_notes')
-    async updateTreatment(@Param('id') id: string, @Param('treatmentId') treatmentId: string, @Body() body: any) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            // State Machine Validation
-            const { data: existing, error: existingError } = await supabase.from('opdesk_sakhi_clinic_treatments')
-                .select('status')
-                .eq('id', treatmentId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .single();
-
-            if (existingError || !existing) {
-                throw new HttpException({ success: false, error: 'Treatment not found' }, HttpStatus.NOT_FOUND);
+                    // Data Handling & Empty Fallbacks
+                    return {
+                        success: true,
+                        data: {
+                            vitals: vitalsRes.data?.length ? vitalsRes.data : [{ vital_type: 'System', vital_value: 'No Vitals Logged' }],
+                            allergies: allergiesRes.data?.length ? allergiesRes.data : [{ allergy_name: 'No Known Allergies [NKA]' }],
+                            medicalHistory: historyRes.data?.length ? historyRes.data : [{ condition_name: 'No Prior Medical History' }],
+                            ongoingTreatments: treatmentsRes.data?.length ? treatmentsRes.data : [{ treatment_name: 'No Active Treatments' }]
+                        }
+                    };
+                } catch (error: any) {
+                    this.logger.error(`GET /api/patients/${id}/dashboard-metrics`, error);
+                    throw new HttpException('Parallel Fetch Failed', HttpStatus.INTERNAL_SERVER_ERROR);
+                }
             }
 
-            if (existing.status === 'COMPLETED' && body.status && body.status !== 'COMPLETED') {
-                throw new HttpException({ success: false, error: 'Cannot change status of a completed treatment' }, HttpStatus.BAD_REQUEST);
+            @Post(':id/vitals')
+            @Permissions('can_view_patients')
+            async addVitals(@Param('id') id: string, @Body() body: any) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const items = Array.isArray(body)
+                        ? body
+                        : (Array.isArray(body?.vitals) ? body.vitals : [body]);
+
+                    const validPayloads = items
+                        .map((item: any) => {
+                            const vitalType = item?.vital_type ?? item?.type;
+                            const vitalValue = item?.vital_value ?? item?.value;
+                            if (!vitalType || vitalValue === undefined || vitalValue === null || String(vitalValue).trim() === '') {
+                                return null;
+                            }
+                            return {
+                                patient_id: id,
+                                clinic_id: clinic_id,
+                                appointment_id: item.appointment_id || body?.appointment_id || null,
+                                vital_type: vitalType,
+                                vital_value: String(vitalValue),
+                                recorded_at: item.recorded_at || body?.recorded_at || new Date().toISOString()
+                            };
+                        })
+                        .filter(Boolean);
+
+                    if (validPayloads.length === 0) {
+                        throw new HttpException({ success: false, error: 'vital_type and value are required' }, HttpStatus.BAD_REQUEST);
+                    }
+
+                    const { data, error } = await supabase
+                        .from('opdesk_sakhi_clinic_patient_vitals')
+                        .insert(validPayloads)
+                        .select();
+
+                    if (error) throw error;
+
+                    // Audit Log
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id,
+                        TenantContext.getUserId(),
+                        id,
+                        { action: 'add_vitals', count: validPayloads.length }
+                    ));
+
+                    return { success: true, data: Array.isArray(body) || Array.isArray(body?.vitals) ? data : data?.[0] };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`POST /api/patients/${id}/vitals`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
             }
-            if (existing.status === 'CANCELLED' && body.status && body.status !== 'CANCELLED') {
-                throw new HttpException({ success: false, error: 'Cannot change status of a cancelled treatment' }, HttpStatus.BAD_REQUEST);
+
+            @Delete(':id/vitals/:vitalId')
+            @Permissions('can_view_patients')
+            async deleteVitals(@Param('id') id: string, @Param('vitalId') vitalId: string) {
+                if (!this.utils.isUuid(id) || !this.utils.isUuid(vitalId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const { error } = await supabase.from('opdesk_sakhi_clinic_patient_vitals')
+                        .delete()
+                        .eq('id', vitalId)
+                        .eq('patient_id', id); // Vitals table does not have clinic_id, isolated via patient_id which belongs to clinic
+                    if (error) throw error;
+
+                    // Audit Log
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id,
+                        TenantContext.getUserId(),
+                        id,
+                        { action: 'delete_vital', vital_id: vitalId }
+                    ));
+
+                    return { success: true, message: 'Vitals record deleted' };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`DELETE /api/patients/${id}/vitals/${vitalId}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
             }
 
-            const payload = this.utils.sanitizePayload({
-                treatment_name: body.treatment_name,
-                description: body.description,
-                status: body.status,
-                cost: body.cost,
-                updated_at: new Date().toISOString()
-            });
+            @Post(':id/allergies')
+            @Permissions('can_view_patients')
+            async addAllergy(@Param('id') id: string, @Body() body: any) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments')
-                .update(payload)
-                .eq('id', treatmentId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id)
-                .select().single();
-            if (error) throw error;
+                const supabase = this.supabaseService.getClient();
+                try {
+                    if (!body?.allergy_name) {
+                        throw new HttpException({ success: false, error: 'allergy_name is required' }, HttpStatus.BAD_REQUEST);
+                    }
 
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.TREATMENT_UPDATED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'update_treatment', treatment_id: treatmentId }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+                    const payload = {
+                        patient_id: id,
+                        clinic_id,
+                        appointment_id: body.appointment_id || null,
+                        allergy_name: body.allergy_name,
+                        severity: body.severity || 'MEDIUM',
+                        reaction: body.reaction || null
+                    };
 
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`PUT /api/patients/${id}/treatments/${treatmentId}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_allergies').insert(payload).select().single();
+                    if (error) throw error;
 
-    @Delete(':id/treatments/:treatmentId')
-    @Permissions('can_write_clinical_notes')
-    async deleteTreatment(@Param('id') id: string, @Param('treatmentId') treatmentId: string) {
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+                    // Audit Log
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id,
+                        TenantContext.getUserId(),
+                        id,
+                        { action: 'add_allergy', allergy_name: body.allergy_name }
+                    ));
 
-        const supabase = this.supabaseService.getClient();
-        try {
-            // Soft delete
-            const { error } = await supabase.from('opdesk_sakhi_clinic_treatments')
-                .update({ status: 'CANCELLED', updated_at: new Date().toISOString() })
-                .eq('id', treatmentId)
-                .eq('patient_id', id)
-                .eq('clinic_id', clinic_id);
-            if (error) throw error;
-
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.TREATMENT_DELETED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'delete_treatment', treatment_id: treatmentId }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return { success: true };
-        } catch (error: any) {
-            this.logger.error(`DELETE /api/patients/${id}/treatments/${treatmentId}`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Get(':id/documents')
-    async getDocuments(@Param('id') id: string) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_documents').select('*').eq('patient_id', id).eq('clinic_id', clinic_id).order('created_at', { ascending: false });
-            if (error) throw error;
-            return { success: true, data: data ?? [] };
-        } catch (error: any) {
-            this.logger.error(`GET /api/patients/${id}/documents`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-
-    @Post(':id/documents')
-    @Permissions('can_view_patients')
-    async createDocument(@Param('id') id: string, @Body() body: any) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            const name = body?.name || body?.filename;
-            const contentType = body?.contentType || 'application/octet-stream';
-            const document_type = body?.document_type || body?.type;
-            const base64 = body?.base64;
-            const urlFromClient = body?.url;
-            if (!name || !document_type) throw new HttpException({ success: false, error: 'Document name and document_type are required' }, HttpStatus.BAD_REQUEST);
-
-            let fileUrl = urlFromClient || '';
-            if (base64) {
-                const fileBuffer = Buffer.from(base64, 'base64');
-                const safeName = name.replace(/\s+/g, '_');
-                const path = `${id}/${Date.now()}-${safeName}`;
-                const { error: uploadError } = await supabase.storage.from('patient-documents').upload(path, fileBuffer, { contentType, upsert: false });
-                if (uploadError) throw uploadError;
-                const { data: publicUrlData } = supabase.storage.from('patient-documents').getPublicUrl(path);
-                fileUrl = publicUrlData?.publicUrl || fileUrl;
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`POST /api/patients/${id}/allergies`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
             }
-            if (!fileUrl) throw new HttpException({ success: false, error: 'Document url or base64 content is required' }, HttpStatus.BAD_REQUEST);
 
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_documents')
-                .insert({ clinic_id, patient_id: id, name, document_type, url: fileUrl, uploaded_at: new Date().toISOString() })
-                .select().single();
-            if (error) throw error;
+            @Patch(':id/allergies/:allergyId')
+            @Permissions('can_view_patients')
+            async updateAllergy(@Param('id') id: string, @Param('allergyId') allergyId: string, @Body() body: any) {
+                if (!this.utils.isUuid(id) || !this.utils.isUuid(allergyId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_DOCUMENT_UPLOADED, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'upload_patient_document', document_id: data.id, document_type }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const updates: any = {};
+                    if (body.severity) updates.severity = body.severity;
+                    if (body.reaction !== undefined) updates.reaction = body.reaction;
 
-            return { success: true, data };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`POST /api/patients/${id}/documents`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                    if (Object.keys(updates).length === 0) {
+                        return { success: true, message: 'No updates provided' };
+                    }
+
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_allergies')
+                        .update(updates)
+                        .eq('id', allergyId)
+                        .eq('patient_id', id)
+                        .eq('clinic_id', clinic_id)
+                        .select().single();
+                    if (error) throw error;
+
+                    // Audit Log
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id,
+                        TenantContext.getUserId(),
+                        id,
+                        { action: 'update_allergy', allergy_id: allergyId, severity: body.severity }
+                    ));
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`PATCH /api/patients/${id}/allergies/${allergyId}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Delete(':id/allergies/:allergyId')
+            @Permissions('can_view_patients')
+            async deleteAllergy(@Param('id') id: string, @Param('allergyId') allergyId: string) {
+                if (!this.utils.isUuid(id) || !this.utils.isUuid(allergyId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const { error } = await supabase.from('opdesk_sakhi_clinic_allergies')
+                        .delete()
+                        .eq('id', allergyId)
+                        .eq('patient_id', id)
+                        .eq('clinic_id', clinic_id);
+                    if (error) throw error;
+
+                    // Audit Log
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id,
+                        TenantContext.getUserId(),
+                        id,
+                        { action: 'delete_allergy', allergy_id: allergyId }
+                    ));
+
+                    return { success: true, message: 'Allergy deleted' };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`DELETE /api/patients/${id}/allergies/${allergyId}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Post(':id/medical-history')
+            @Permissions('can_view_patients')
+            async addMedicalHistory(@Param('id') id: string, @Body() body: any) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    if (!body?.condition_name) {
+                        throw new HttpException({ success: false, error: 'condition_name is required' }, HttpStatus.BAD_REQUEST);
+                    }
+
+                    // Check for duplicate active conditions
+                    const { data: existingConditions } = await supabase.from('opdesk_sakhi_clinic_medical_history')
+                        .select('id')
+                        .eq('patient_id', id)
+                        .eq('clinic_id', clinic_id)
+                        .eq('condition_name', body.condition_name)
+                        .eq('status', 'ACTIVE');
+
+                    if (existingConditions && existingConditions.length > 0) {
+                        return { success: true, message: 'Patient already has an active condition with this name', data: existingConditions[0] };
+                    }
+
+                    const payload = {
+                        patient_id: id,
+                        clinic_id,
+                        appointment_id: body.appointment_id || null,
+                        condition_name: body.condition_name,
+                        status: body.status || 'ACTIVE',
+                        diagnosis_date: body.diagnosis_date || null
+                    };
+
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_medical_history').insert(payload).select().single();
+                    if (error) throw error;
+
+                    // Audit Log
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id,
+                        TenantContext.getUserId(),
+                        id,
+                        { action: 'add_medical_history', condition_name: body.condition_name }
+                    ));
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`POST /api/patients/${id}/medical-history`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Delete(':id/medical-history/:historyId')
+            @Permissions('can_view_patients')
+            async deleteMedicalHistory(@Param('id') id: string, @Param('historyId') historyId: string) {
+                if (!this.utils.isUuid(id) || !this.utils.isUuid(historyId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const { error } = await supabase.from('opdesk_sakhi_clinic_medical_history')
+                        .delete()
+                        .eq('id', historyId)
+                        .eq('patient_id', id)
+                        .eq('clinic_id', clinic_id);
+                    if (error) throw error;
+
+                    // Audit Log
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id,
+                        TenantContext.getUserId(),
+                        id,
+                        { action: 'delete_medical_history', history_id: historyId }
+                    ));
+
+                    return { success: true, message: 'Medical history deleted' };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`DELETE /api/patients/${id}/medical-history/${historyId}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Patch(':id/medical-history/:historyId/resolve')
+            @Permissions('can_view_patients')
+            async resolveMedicalHistory(@Param('id') id: string, @Param('historyId') historyId: string) {
+                if (!this.utils.isUuid(id) || !this.utils.isUuid(historyId)) throw new HttpException({ success: false, error: 'Invalid id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_medical_history')
+                        .update({ status: 'RESOLVED' })
+                        .eq('id', historyId)
+                        .eq('patient_id', id)
+                        .eq('clinic_id', clinic_id)
+                        .select().single();
+                    if (error) throw error;
+
+                    // Audit Log
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id,
+                        TenantContext.getUserId(),
+                        id,
+                        { action: 'resolve_medical_history', history_id: historyId }
+                    ));
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`PATCH /api/patients/${id}/medical-history/${historyId}/resolve`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Get(':id/timeline')
+            async getTimeline(
+                @Param('id') id: string,
+                @Query('page') page = '1',
+                @Query('limit') limit = '20',
+                @Query('types') types ?: string
+            ) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const pageNum = parseInt(page, 10) || 1;
+                    const limitNum = parseInt(limit, 10) || 20;
+                    const from = (pageNum - 1) * limitNum;
+                    const to = from + limitNum - 1;
+
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    let query = supabase.from('opdesk_sakhi_clinic_patient_timeline_view').select('*', { count: 'exact' })
+                        .eq('patient_id', id)
+                        .in ('clinic_id', orgClinicIds);
+
+                    if (types) {
+                        const typeArray = types.split(',').map(t => t.trim().toUpperCase());
+                        if (typeArray.length > 0) {
+                            query = query.in('event_type', typeArray);
+                        }
+                    }
+
+                    const { data, count, error } = await query
+                        .order('event_date', { ascending: false })
+                        .range(from, to);
+
+                    if (error) throw error;
+                    return { success: true, data: data ?? [], pagination: { page: pageNum, limit: limitNum, total: count ?? 0 } };
+                } catch (error: any) {
+                    this.logger.error(`GET /api/patients/${id}/timeline`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Patch(':id')
+            @Permissions('can_manage_schedule')
+            async update(@Param('id') id: string, @Body() body: any) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                const tv = this.utils.toValue.bind(this.utils);
+                try {
+                    const mobile = tv(body.mobile) ?? tv(body.phone);
+                    const updatedName = tv(body.name);
+
+                    // If both name and mobile are being set, check for exact duplicates (same name + same mobile)
+                    // to prevent accidentally creating a carbon-copy patient via update.
+                    if (mobile && updatedName) {
+                        const normalizedName = String(updatedName).trim().replace(/\s+/g, ' ');
+                        const { data: dupeCheck } = await supabase
+                            .from('opdesk_sakhi_clinic_patients').select('id').eq('clinic_id', clinic_id).eq('mobile', mobile).ilike('name', normalizedName).neq('id', id).limit(1);
+                        if (dupeCheck && dupeCheck.length > 0) {
+                            throw new HttpException({ success: false, error: 'Another patient with this exact name and mobile number already exists' }, HttpStatus.CONFLICT);
+                        }
+                    }
+                    const sanitized = this.utils.sanitizePayload({
+                        lead_id: tv(body.lead_id), name: tv(body.name), mobile,
+                        relation: tv(body.relation), marital_status: tv(body.marital_status) ?? tv(body.maritalStatus),
+                        gender: tv(body.gender), dob: tv(body.dob), age: tv(body.age),
+                        blood_group: tv(body.blood_group) ?? tv(body.bloodGroup), aadhar: tv(body.aadhar),
+                        email: tv(body.email), house: tv(body.house), street: tv(body.street) ?? tv(body.address),
+                        area: tv(body.area), city: tv(body.city), district: tv(body.district), state: tv(body.state),
+                        postal_code: tv(body.postal_code) ?? tv(body.postalCode),
+                        location: tv(body.location),
+                        emergency_contact_name: tv(body.emergency_contact_name),
+                        emergency_contact_phone: tv(body.emergency_contact_phone),
+                        emergency_contact_relation: tv(body.emergency_contact_relation),
+                        assigned_doctor_id: tv(body.assigned_doctor_id),
+                        referral_doctor: tv(body.referral_doctor) ?? tv(body.referralDoctor),
+                        registration_date: tv(body.registration_date) ?? tv(body.date), status: tv(body.status),
+                    });
+                    delete (sanitized as any).id;
+                    delete (sanitized as any).uhid;
+                    delete (sanitized as any).created_at;
+                    delete (sanitized as any).clinic_id; // don't allow changing clinic_id
+
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    const { data: existingPatient } = await supabase
+                        .from('opdesk_sakhi_clinic_patients')
+                        .select('id, clinic_id')
+                        .eq('id', id)
+                        .in('clinic_id', orgClinicIds)
+                        .maybeSingle();
+                    if (!existingPatient) throw new HttpException({ success: false, error: 'Patient not found' }, HttpStatus.NOT_FOUND);
+
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients').update(sanitized).eq('id', id).in('clinic_id', orgClinicIds).select().single();
+                    if (error?.code === 'PGRST116') throw new HttpException({ success: false, error: 'Patient not found' }, HttpStatus.NOT_FOUND);
+                    if (error) throw error;
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                        clinic_id, actor_id, id, {
+                            action: 'update_patient',
+                            origin_clinic_id: existingPatient.clinic_id,
+                            acting_clinic_id: clinic_id,
+                            cross_branch: existingPatient.clinic_id !== clinic_id,
+                        }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    // Handle DB unique constraint violation gracefully
+                    if (error?.code === '23505') {
+                        this.logger.warn('DB unique constraint hit on mobile update — constraint needs to be dropped for family member support', { clinic_id, id });
+                        throw new HttpException({ success: false, error: 'A patient with this mobile number already exists. To allow shared numbers, the database constraint must be updated.' }, HttpStatus.CONFLICT);
+                    }
+                    this.logger.error(`PATCH /api/patients/${id}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Get(':id/appointments')
+            async getPatientAppointments(@Param('id') id: string) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_appointments').select('*').eq('patient_id', id).in('clinic_id', orgClinicIds).order('appointment_date', { ascending: false });
+                    if (error) throw error;
+                    return { success: true, data };
+                } catch (error: any) {
+                    this.logger.error(`GET /api/patients/${id}/appointments`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Get(':id/clinical-notes')
+            async getClinicalNotes(@Param('id') id: string) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_patient_notes').select('id, patient_id, author_id, note, created_at, clinic_id').eq('patient_id', id).in('clinic_id', orgClinicIds).order('created_at', { ascending: false });
+                    if (error) throw error;
+                    return { success: true, data: data ?? [] };
+                } catch (error: any) {
+                    this.logger.error(`GET /api/patients/${id}/clinical-notes`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Post(':id/clinical-notes')
+            @Permissions('can_write_clinical_notes')
+            async createClinicalNote(@Param('id') id: string, @Body() body: any) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    if (!body?.note) throw new HttpException({ success: false, error: 'note is required' }, HttpStatus.BAD_REQUEST);
+                    const payload = this.utils.sanitizePayload({ clinic_id, patient_id: id, author_id: this.utils.isUuid(body?.doctor_id) ? body.doctor_id : null, note: body.note });
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_patient_notes').insert(payload).select().single();
+                    if (error) throw error;
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_NOTE_CREATED, new PatientEvent(
+                        clinic_id, actor_id, id, { action: 'create_clinical_note', note_id: data.id }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`POST /api/patients/${id}/clinical-notes`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Get(':id/notes')
+            async getNotes(@Param('id') id: string) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes').select('*').eq('patient_id', id).in('clinic_id', orgClinicIds).order('created_at', { ascending: false });
+                    if (error) throw error;
+                    return { success: true, data };
+                } catch (error: any) {
+                    this.logger.error(`GET /api/patients/${id}/notes`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Post(':id/notes')
+            @Permissions('can_write_clinical_notes')
+            async createNote(@Param('id') id: string, @Body() body: any) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    if (!body?.doctor_id) throw new HttpException({ success: false, error: 'doctor_id is required' }, HttpStatus.BAD_REQUEST);
+                    const payload = this.utils.sanitizePayload({ clinic_id, patient_id: id, doctor_id: body.doctor_id, appointment_id: body.appointment_id, subjective: body.subjective, objective: body.objective, assessment: body.assessment, plan: body.plan });
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes').insert(payload).select().single();
+                    if (error) throw error;
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_NOTE_CREATED, new PatientEvent(
+                        clinic_id, actor_id, id, { action: 'create_structured_note', note_id: data.id }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`POST /api/patients/${id}/notes`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Put(':id/notes/:noteId')
+            @Permissions('can_write_clinical_notes')
+            async updateNote(@Param('id') id: string, @Param('noteId') noteId: string, @Body() body: any) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const actor_id = TenantContext.getUserId();
+
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    // Fetch original note for compliance checks (within same org)
+                    const { data: originalNote, error: fetchError } = await supabase.from('opdesk_sakhi_clinical_notes')
+                        .select('doctor_id, created_at, clinic_id')
+                        .eq('id', noteId)
+                        .eq('patient_id', id)
+                        .in('clinic_id', orgClinicIds)
+                        .single();
+
+                    if (fetchError || !originalNote) {
+                        throw new HttpException({ success: false, error: 'Note not found' }, HttpStatus.NOT_FOUND);
+                    }
+
+                    // Auth Check
+                    if (originalNote.doctor_id !== actor_id) {
+                        throw new HttpException({ success: false, error: 'Unauthorized to edit this note' }, HttpStatus.FORBIDDEN);
+                    }
+
+                    // Time Limit Check (48 hours)
+                    const hoursSinceCreation = (new Date().getTime() - new Date(originalNote.created_at).getTime()) / (1000 * 60 * 60);
+                    if (hoursSinceCreation > 48) {
+                        throw new HttpException({ success: false, error: 'Note is locked and cannot be edited after 48 hours' }, HttpStatus.FORBIDDEN);
+                    }
+
+                    const payload = this.utils.sanitizePayload({ subjective: body.subjective, objective: body.objective, assessment: body.assessment, plan: body.plan, updated_at: new Date().toISOString() });
+
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes')
+                        .update(payload)
+                        .eq('id', noteId)
+                        .eq('patient_id', id)
+                        .in('clinic_id', orgClinicIds)
+                        .select().single();
+                    if (error) throw error;
+
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_NOTE_UPDATED, new PatientEvent(
+                        clinic_id, actor_id, id, { action: 'update_structured_note', note_id: noteId }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`PUT /api/patients/${id}/notes/${noteId}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Delete(':id/notes/:noteId')
+            @Permissions('can_write_clinical_notes')
+            async deleteNote(@Param('id') id: string, @Param('noteId') noteId: string) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const actor_id = TenantContext.getUserId();
+
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    // Fetch original note for auth check (within same org)
+                    const { data: originalNote, error: fetchError } = await supabase.from('opdesk_sakhi_clinical_notes')
+                        .select('doctor_id')
+                        .eq('id', noteId)
+                        .eq('patient_id', id)
+                        .in('clinic_id', orgClinicIds)
+                        .single();
+
+                    if (fetchError || !originalNote) {
+                        throw new HttpException({ success: false, error: 'Note not found' }, HttpStatus.NOT_FOUND);
+                    }
+
+                    // Auth Check
+                    if (originalNote.doctor_id !== actor_id) {
+                        throw new HttpException({ success: false, error: 'Unauthorized to delete this note' }, HttpStatus.FORBIDDEN);
+                    }
+
+                    // Soft delete
+                    const { error } = await supabase.from('opdesk_sakhi_clinical_notes')
+                        .update({ status: 'DELETED', updated_at: new Date().toISOString() })
+                        .eq('id', noteId)
+                        .eq('patient_id', id)
+                        .in('clinic_id', orgClinicIds);
+                    if (error) throw error;
+
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_NOTE_DELETED, new PatientEvent(
+                        clinic_id, actor_id, id, { action: 'delete_structured_note', note_id: noteId }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`DELETE /api/patients/${id}/notes/${noteId}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Get(':id/treatments')
+            async getTreatments(@Param('id') id: string) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments')
+                        .select('*')
+                        .eq('patient_id', id)
+                        .in('clinic_id', orgClinicIds)
+                        .order('created_at', { ascending: false });
+                    if (error) throw error;
+                    return { success: true, data };
+                } catch (error: any) {
+                    this.logger.error(`GET /api/patients/${id}/treatments`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Post(':id/treatments')
+            @Permissions('can_write_clinical_notes')
+            async createTreatment(@Param('id') id: string, @Body() body: any) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    if (!body?.treatment_name) throw new HttpException({ success: false, error: 'treatment_name is required' }, HttpStatus.BAD_REQUEST);
+
+                    // Parent Validation (allow linking to a parent treatment in another branch of the SAME org)
+                    if (this.utils.isUuid(body.parent_treatment_id)) {
+                        const orgClinicIds = await this.getOrgClinicIds(supabase);
+                        const { data: parent, error: parentError } = await supabase.from('opdesk_sakhi_clinic_treatments')
+                            .select('id')
+                            .eq('id', body.parent_treatment_id)
+                            .eq('patient_id', id)
+                            .in('clinic_id', orgClinicIds)
+                            .single();
+
+                        if (parentError || !parent) {
+                            throw new HttpException({ success: false, error: 'Invalid parent_treatment_id: Treatment not found or belongs to another patient' }, HttpStatus.BAD_REQUEST);
+                        }
+                    }
+
+                    const payload = this.utils.sanitizePayload({
+                        clinic_id,
+                        patient_id: id,
+                        doctor_id: this.utils.isUuid(body.doctor_id) ? body.doctor_id : null,
+                        treatment_name: body.treatment_name,
+                        description: body.description,
+                        status: body.status || 'PLANNED',
+                        cost: body.cost || null,
+                        parent_treatment_id: this.utils.isUuid(body.parent_treatment_id) ? body.parent_treatment_id : null
+                    });
+
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments').insert(payload).select().single();
+                    if (error) throw error;
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.TREATMENT_CREATED, new PatientEvent(
+                        clinic_id, actor_id, id, { action: 'create_treatment', treatment_id: data.id }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`POST /api/patients/${id}/treatments`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Put(':id/treatments/:treatmentId')
+            @Permissions('can_write_clinical_notes')
+            async updateTreatment(@Param('id') id: string, @Param('treatmentId') treatmentId: string, @Body() body: any) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    // State Machine Validation (scoped to same organization for cross-branch continuity)
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    const { data: existing, error: existingError } = await supabase.from('opdesk_sakhi_clinic_treatments')
+                        .select('status, clinic_id')
+                        .eq('id', treatmentId)
+                        .eq('patient_id', id)
+                        .in('clinic_id', orgClinicIds)
+                        .single();
+
+                    if (existingError || !existing) {
+                        throw new HttpException({ success: false, error: 'Treatment not found' }, HttpStatus.NOT_FOUND);
+                    }
+
+                    if (existing.status === 'COMPLETED' && body.status && body.status !== 'COMPLETED') {
+                        throw new HttpException({ success: false, error: 'Cannot change status of a completed treatment' }, HttpStatus.BAD_REQUEST);
+                    }
+                    if (existing.status === 'CANCELLED' && body.status && body.status !== 'CANCELLED') {
+                        throw new HttpException({ success: false, error: 'Cannot change status of a cancelled treatment' }, HttpStatus.BAD_REQUEST);
+                    }
+
+                    let openChildren: any[] = [];
+                    if (body.status === 'COMPLETED') {
+                        const { data: childrenData } = await supabase
+                            .from('opdesk_sakhi_clinic_treatments')
+                            .select('id, treatment_name, status, clinic_id')
+                            .eq('parent_treatment_id', treatmentId)
+                            .eq('patient_id', id)
+                            .in('clinic_id', orgClinicIds)
+                            .in('status', ['PLANNED', 'IN_PROGRESS']);
+                        openChildren = childrenData || [];
+                        if (openChildren.length > 0 && body.cascade_children !== true) {
+                            return {
+                                success: true,
+                                requires_confirmation: true,
+                                code: 'OPEN_CHILD_TREATMENTS',
+                                message: `This treatment has ${openChildren.length} open sub-treatment(s). Confirm to mark them COMPLETED as well.`,
+                                open_children: openChildren,
+                            };
+                        }
+                    }
+
+                    const payload = this.utils.sanitizePayload({
+                        treatment_name: body.treatment_name,
+                        description: body.description,
+                        status: body.status,
+                        cost: body.cost,
+                        updated_at: new Date().toISOString()
+                    });
+
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments')
+                        .update(payload)
+                        .eq('id', treatmentId)
+                        .eq('patient_id', id)
+                        .in('clinic_id', orgClinicIds)
+                        .select().single();
+                    if (error) throw error;
+
+                    if (body.status === 'COMPLETED' && body.cascade_children === true && openChildren.length > 0) {
+                        const childIds = openChildren.map((c: any) => c.id);
+                        await supabase.from('opdesk_sakhi_clinic_treatments')
+                            .update({ status: 'COMPLETED', updated_at: new Date().toISOString() })
+                            .in('id', childIds)
+                            .eq('patient_id', id)
+                            .in('clinic_id', orgClinicIds);
+                    }
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.TREATMENT_UPDATED, new PatientEvent(
+                        clinic_id, actor_id, id, {
+                        action: 'update_treatment',
+                        treatment_id: treatmentId,
+                        origin_clinic_id: existing.clinic_id,
+                        acting_clinic_id: clinic_id,
+                        cross_branch: existing.clinic_id !== clinic_id,
+                    }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`PUT /api/patients/${id}/treatments/${treatmentId}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Delete(':id/treatments/:treatmentId')
+            @Permissions('can_write_clinical_notes')
+            async deleteTreatment(@Param('id') id: string, @Param('treatmentId') treatmentId: string) {
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    // Soft delete (within same org)
+                    const { error } = await supabase.from('opdesk_sakhi_clinic_treatments')
+                        .update({ status: 'CANCELLED', updated_at: new Date().toISOString() })
+                        .eq('id', treatmentId)
+                        .eq('patient_id', id)
+                        .in('clinic_id', orgClinicIds);
+                    if (error) throw error;
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.TREATMENT_DELETED, new PatientEvent(
+                        clinic_id, actor_id, id, { action: 'delete_treatment', treatment_id: treatmentId }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true };
+                } catch (error: any) {
+                    this.logger.error(`DELETE /api/patients/${id}/treatments/${treatmentId}`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Get(':id/documents')
+            async getDocuments(@Param('id') id: string) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_documents').select('*').eq('patient_id', id).in('clinic_id', orgClinicIds).order('created_at', { ascending: false });
+                    if (error) throw error;
+                    return { success: true, data: data ?? [] };
+                } catch (error: any) {
+                    this.logger.error(`GET /api/patients/${id}/documents`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Post(':id/documents')
+            @Permissions('can_view_patients')
+            async createDocument(@Param('id') id: string, @Body() body: any) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    const name = body?.name || body?.filename;
+                    const contentType = body?.contentType || 'application/octet-stream';
+                    const document_type = body?.document_type || body?.type;
+                    const base64 = body?.base64;
+                    const urlFromClient = body?.url;
+                    if (!name || !document_type) throw new HttpException({ success: false, error: 'Document name and document_type are required' }, HttpStatus.BAD_REQUEST);
+
+                    let fileUrl = urlFromClient || '';
+                    if (base64) {
+                        const fileBuffer = Buffer.from(base64, 'base64');
+                        const safeName = name.replace(/\s+/g, '_');
+                        const path = `${id}/${Date.now()}-${safeName}`;
+                        const { error: uploadError } = await supabase.storage.from('patient-documents').upload(path, fileBuffer, { contentType, upsert: false });
+                        if (uploadError) throw uploadError;
+                        const { data: publicUrlData } = supabase.storage.from('patient-documents').getPublicUrl(path);
+                        fileUrl = publicUrlData?.publicUrl || fileUrl;
+                    }
+                    if (!fileUrl) throw new HttpException({ success: false, error: 'Document url or base64 content is required' }, HttpStatus.BAD_REQUEST);
+
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_documents')
+                        .insert({ clinic_id, patient_id: id, name, document_type, url: fileUrl, uploaded_at: new Date().toISOString() })
+                        .select().single();
+                    if (error) throw error;
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_DOCUMENT_UPLOADED, new PatientEvent(
+                        clinic_id, actor_id, id, { action: 'upload_patient_document', document_id: data.id, document_type }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, data };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`POST /api/patients/${id}/documents`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            @Post(':id/reset-pin')
+            async resetPin(@Param('id') id: string, @Body() body: { newPin?: string }) {
+                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+
+                const supabase = this.supabaseService.getClient();
+                try {
+                    // Generate a 4-digit PIN if none provided
+                    const newPin = body.newPin || Math.floor(1000 + Math.random() * 9000).toString();
+
+                    // Hash the PIN
+                    const pin_hash = await bcrypt.hash(newPin, 10);
+
+                    // Update patient record
+                    const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients')
+                        .update({
+                            pin_hash,
+                            failed_attempts: 0,
+                            locked_until: null
+                        })
+                        .eq('id', id)
+                        .eq('clinic_id', clinic_id)
+                        .select('id, name, mobile')
+                        .single();
+
+                    if (error) throw error;
+
+                    const actor_id = TenantContext.getUserId();
+                    await this.eventsQueue.add(DFO_EVENTS.PATIENT_PIN_RESET, new PatientEvent(
+                        clinic_id, actor_id, id, { action: 'reset_patient_pin' }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return {
+                        success: true,
+                        message: 'PIN successfully reset',
+                        newPin // We return it so the clinic frontend can display it to the user
+                    };
+                } catch (error: any) {
+                    if (error instanceof HttpException) throw error;
+                    this.logger.error(`POST /api/patients/${id}/reset-pin`, error);
+                    throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+                }
+            }
         }
-    }
-
-    @Post(':id/reset-pin')
-    async resetPin(@Param('id') id: string, @Body() body: { newPin?: string }) {
-        if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-        const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-        const supabase = this.supabaseService.getClient();
-        try {
-            // Generate a 4-digit PIN if none provided
-            const newPin = body.newPin || Math.floor(1000 + Math.random() * 9000).toString();
-
-            // Hash the PIN
-            const pin_hash = await bcrypt.hash(newPin, 10);
-
-            // Update patient record
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients')
-                .update({
-                    pin_hash,
-                    failed_attempts: 0,
-                    locked_until: null
-                })
-                .eq('id', id)
-                .eq('clinic_id', clinic_id)
-                .select('id, name, mobile')
-                .single();
-
-            if (error) throw error;
-
-            const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_PIN_RESET, new PatientEvent(
-                clinic_id, actor_id, id, { action: 'reset_patient_pin' }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
-
-            return {
-                success: true,
-                message: 'PIN successfully reset',
-                newPin // We return it so the clinic frontend can display it to the user
-            };
-        } catch (error: any) {
-            if (error instanceof HttpException) throw error;
-            this.logger.error(`POST /api/patients/${id}/reset-pin`, error);
-            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-}

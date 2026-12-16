@@ -1,4 +1,4 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, Injectable, UnauthorizedException, ForbiddenException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as jwt from 'jsonwebtoken';
 import { ClinicsSupabaseService } from '../services/clinics-supabase.service';
@@ -29,7 +29,7 @@ export class ClinicsAuthGuard implements CanActivate {
         try {
             const decoded = jwt.verify(token, this.jwtSecret) as any;
             if (decoded.is_super_admin) {
-                // Bypass clinic user check for super admins
+                throw new ForbiddenException('Access Denied: Super Admins cannot access clinic or patient routes.');
             } else {
                 // Query DB to verify the user is still active (blocks Zombie Tokens)
                 const supabase = this.supabaseService.getClient();
@@ -65,7 +65,7 @@ export class ClinicsAuthGuard implements CanActivate {
             };
             return true;
         } catch (err: any) {
-            if (err instanceof UnauthorizedException) {
+            if (err instanceof UnauthorizedException || err instanceof ForbiddenException) {
                 throw err;
             }
             this.logger.warn('JWT validation failed');

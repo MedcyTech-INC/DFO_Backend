@@ -24,8 +24,15 @@ export class RolesGuard implements CanActivate {
 
         const hasRole = () => requiredRoles.some((role) => user.role.toLowerCase() === role.toLowerCase());
         
-        // Super Admins automatically bypass standard role restrictions
-        if (user.is_super_admin || hasRole()) {
+        // Platform Super Admins are restricted to /api/v1/superadmin/* only
+        if (user.is_super_admin) {
+            throw new HttpException(
+                { success: false, error: 'Access Denied: Super Admins cannot access clinic or patient routes.' },
+                HttpStatus.FORBIDDEN
+            );
+        }
+
+        if (hasRole()) {
             return true;
         }
 

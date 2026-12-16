@@ -35,21 +35,33 @@ export class AppointmentsController {
         @Query('doctor_id') doctorId?: string,
         @Query('start_date') startDate?: string,
         @Query('end_date') endDate?: string,
-        @Query('today_only') todayOnly?: string
+        @Query('today_only') todayOnly?: string,
+        @Query('scope') scope?: string
     ) {
         const clinic_id = TenantContext.getClinicId();
-        if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+        if (!clinic_id && !TenantContext.isOrgAdmin()) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
         const supabase = this.supabaseService.getClient();
 
         try {
+            let allowedClinicIds: string[] = clinic_id ? [clinic_id] : [];
+            if (scope === 'org' && TenantContext.isOrgAdmin() && TenantContext.getOrganizationId()) {
+                const { data: orgClinics } = await supabase.from('opdesk_clinics').select('id').eq('organization_id', TenantContext.getOrganizationId());
+                if (orgClinics && orgClinics.length > 0) allowedClinicIds = orgClinics.map((c: any) => c.id);
+            }
+
             const pageNum = parseInt(page, 10);
             const limitNum = parseInt(limit, 10);
             const start = (pageNum - 1) * limitNum;
             const end = start + limitNum - 1;
 
             let query = supabase.from('opdesk_sakhi_clinic_appointments')
-                .select(`id, patient_id, lead_id, doctor_id, appointment_date, start_time, end_time, type, status, queue_status, token_number, visit_reason, resource_id, patient_name_snapshot, sex_snapshot, doctor_name_snapshot, patient_phone_snapshot, patient_dob_snapshot, patient_age_snapshot, cancellation_reason, cancelled_at, created_at, doctor:opdesk_sakhi_clinic_users!doctor_id(first_name, last_name), patient:opdesk_sakhi_clinic_patients!patient_id(name)`, { count: 'exact' })
-                .eq('clinic_id', clinic_id);
+                .select(`id, clinic_id, patient_id, lead_id, doctor_id, appointment_date, start_time, end_time, type, status, queue_status, token_number, visit_reason, resource_id, patient_name_snapshot, sex_snapshot, doctor_name_snapshot, patient_phone_snapshot, patient_dob_snapshot, patient_age_snapshot, cancellation_reason, cancelled_at, created_at, doctor:opdesk_sakhi_clinic_users!doctor_id(first_name, last_name), patient:opdesk_sakhi_clinic_patients!patient_id(name)`, { count: 'exact' });
+
+            if (allowedClinicIds.length === 1) {
+                query = query.eq('clinic_id', allowedClinicIds[0]);
+            } else if (allowedClinicIds.length > 1) {
+                query = query.in('clinic_id', allowedClinicIds);
+            }
 
             if (todayOnly === 'true' && !date && !startDate && !endDate) {
                 const now = new Date();
@@ -239,10 +251,22 @@ export class AppointmentsController {
                 } else throw new HttpException({ success: false, error: 'patient_id or lead_id is required' }, HttpStatus.BAD_REQUEST);
             }
 
+            // Resolve all clinics belonging to the current organization for cross-branch patient lookup
+            let orgClinicIds: string[] = [clinic_id];
+            let orgId = TenantContext.getOrganizationId();
+            if (!orgId) {
+                const { data: cRow } = await supabase.from('opdesk_clinics').select('organization_id').eq('id', clinic_id).maybeSingle();
+                orgId = cRow?.organization_id || undefined;
+            }
+            if (orgId) {
+                const { data: orgClinics } = await supabase.from('opdesk_clinics').select('id').eq('organization_id', orgId);
+                if (orgClinics && orgClinics.length > 0) orgClinicIds = orgClinics.map((c: any) => c.id);
+            }
+
             if (patient_id) {
                 if (!this.utils.isUuid(patient_id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-                const { data: patient, error: patientError } = await supabase.from('opdesk_sakhi_clinic_patients').select('id, name, mobile').eq('id', patient_id).eq('clinic_id', clinic_id).single();
-                if (patientError?.code === 'PGRST116' || !patient) throw new HttpException({ success: false, error: 'Patient not found or belongs to another clinic' }, HttpStatus.NOT_FOUND);
+                const { data: patient, error: patientError } = await supabase.from('opdesk_sakhi_clinic_patients').select('id, name, mobile, clinic_id').eq('id', patient_id).in('clinic_id', orgClinicIds).single();
+                if (patientError?.code === 'PGRST116' || !patient) throw new HttpException({ success: false, error: 'Patient not found or belongs to another organization' }, HttpStatus.NOT_FOUND);
                 if (patientError) throw patientError;
                 if (!nameSnapshot) nameSnapshot = patient.name;
                 if (!patientPhoneSnapshot) patientPhoneSnapshot = patient.mobile;
@@ -256,15 +280,66 @@ export class AppointmentsController {
             }
 
             if (doctor_id) {
+                // Support multi-branch Doctors assigned via opdesk_clinic_staff as well as primary clinic_id
+                const { data: membership } = await supabase
+                    .from('opdesk_clinic_staff')
+                    .select('user_id, role, is_active')
+                    .eq('user_id', doctor_id)
+                    .eq('clinic_id', clinic_id)
+                    .eq('is_active', true)
+                    .maybeSingle();
+
                 const { data: doctorRow, error: doctorNameError } = await supabase
                     .from('opdesk_sakhi_clinic_users')
-                    .select('id, first_name, last_name')
+                    .select('id, first_name, last_name, clinic_id, role')
                     .eq('id', doctor_id)
-                    .eq('clinic_id', clinic_id)
                     .eq('role', 'Doctor')
                     .maybeSingle();
                 if (doctorNameError && doctorNameError.code !== 'PGRST116') throw doctorNameError;
-                if (!doctorRow) throw new HttpException({ success: false, error: 'Doctor not found or invalid role' }, HttpStatus.BAD_REQUEST);
+                const isAssignedHere = !!doctorRow && (doctorRow.clinic_id === clinic_id || !!membership);
+                if (!isAssignedHere) throw new HttpException({ success: false, error: 'Doctor not found or not assigned to this branch' }, HttpStatus.BAD_REQUEST);
+
+                // Check global leave across all branches + branch slot availability / doctor willingness
+                if (appointment_date) {
+                    const { data: leaveRow } = await supabase
+                        .from('opdesk_sakhi_clinic_doctor_leaves')
+                        .select('id, leave_type, reason')
+                        .eq('doctor_id', doctor_id)
+                        .eq('leave_date', appointment_date)
+                        .maybeSingle();
+
+                    if (leaveRow) {
+                        throw new HttpException(
+                            { success: false, error: `Doctor is on leave on ${appointment_date}${leaveRow.reason ? ` (${leaveRow.reason})` : ''}.` },
+                            HttpStatus.CONFLICT,
+                        );
+                    }
+
+                    if (start_time) {
+                        const { data: daySlots } = await supabase
+                            .from('opdesk_sakhi_clinic_availability_slots')
+                            .select('id, start_time, end_time, capacity, booked_count, status')
+                            .eq('doctor_id', doctor_id)
+                            .eq('clinic_id', clinic_id)
+                            .eq('slot_date', appointment_date);
+
+                        if (daySlots && daySlots.length > 0) {
+                            const matchingSlot = daySlots.find((s: any) => String(s.start_time).slice(0, 5) === String(start_time).slice(0, 5));
+                            const isAvailable = matchingSlot && matchingSlot.status === 'AVAILABLE' && (matchingSlot.booked_count || 0) < (matchingSlot.capacity || 1);
+                            if (!isAvailable && body?.doctor_willing !== true) {
+                                throw new HttpException(
+                                    {
+                                        success: false,
+                                        code: 'DOCTOR_SLOT_UNAVAILABLE',
+                                        error: 'Doctor is not scheduled or slot is full at this time. Confirm doctor willingness to override.',
+                                    },
+                                    HttpStatus.CONFLICT,
+                                );
+                            }
+                        }
+                    }
+                }
+
                 const doctorFullName = [doctorRow.first_name, doctorRow.last_name].filter(Boolean).join(' ').trim();
                 if (!doctorNameSnapshot || doctorNameSnapshot === doctor_id) doctorNameSnapshot = doctorFullName || doctor_id;
             }

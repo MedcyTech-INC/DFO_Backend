@@ -162,6 +162,10 @@ export class AuthController {
 
             const displayName = user.name || user.full_name || (user.email ? user.email.split('@')[0].split('.').map((p: string) => p.charAt(0).toUpperCase() + p.slice(1)).join(' ') : 'User');
 
+            const { organizationId, branches, defaultClinicId } = await this.resolveUserBranches(supabase, user);
+            const activeClinicId = defaultClinicId || user.clinic_id;
+            const isOrgAdmin = !!user.is_org_admin;
+            const isClinicAdmin = user.is_clinic_admin || user.role === 'admin' || user.role === 'Admin';
 
             const token = jwt.sign(
                 {
@@ -173,9 +177,11 @@ export class AuthController {
                     name: [user.first_name, user.last_name].filter(Boolean).join(' ') || (user.email ? user.email.split('@')[0] : 'User'),
                     first_name: user.first_name,
                     last_name: user.last_name,
-                    clinic_id: user.clinic_id,
+                    clinic_id: activeClinicId,
+                    organization_id: organizationId,
                     is_super_admin: user.is_super_admin,
-                    is_clinic_admin: user.is_clinic_admin || user.role === 'admin' || user.role === 'Admin'
+                    is_org_admin: isOrgAdmin,
+                    is_clinic_admin: isClinicAdmin
                 },
                 this.jwtSecret,
                 { expiresIn: this.jwtExpiresIn },
@@ -194,10 +200,13 @@ export class AuthController {
                 profile_image_url: user.profile_image_url,
                 email: user.email,
                 role: user.role,
-                clinic_id: user.clinic_id,
+                clinic_id: activeClinicId,
+                organization_id: organizationId,
                 clinic_specialty: clinicSpecialty,
                 is_super_admin: user.is_super_admin,
-                is_clinic_admin: user.is_clinic_admin || user.role === 'admin' || user.role === 'Admin',
+                is_org_admin: isOrgAdmin,
+                is_clinic_admin: isClinicAdmin,
+                branches,
                 specialization: user.specialization,
                 is_active: user.is_active,
                 status: user.status,
@@ -261,6 +270,9 @@ export class AuthController {
                 }
             }
 
+            const { organizationId, branches, defaultClinicId } = await this.resolveUserBranches(supabase, user);
+            const activeClinicId = decoded.clinic_id || defaultClinicId || user.clinic_id;
+
             return {
                 success: true,
                 user: {
@@ -277,10 +289,13 @@ export class AuthController {
                     profile_image_url: user.profile_image_url,
                     email: user.email,
                     role: user.role,
-                    clinic_id: user.clinic_id,
+                    clinic_id: activeClinicId,
+                    organization_id: organizationId,
                     clinic_specialty: clinicSpecialty,
                     is_super_admin: user.is_super_admin,
+                    is_org_admin: !!user.is_org_admin,
                     is_clinic_admin: user.is_clinic_admin || user.role === 'admin' || user.role === 'Admin',
+                    branches,
                     is_active: user.is_active !== false
                 }
             };
@@ -346,8 +361,10 @@ export class AuthController {
             role: 'authenticated',
             user_role: data.role,
             name: data.name,
-            clinic_id: data.clinic_id,
+            clinic_id: decoded.clinic_id || data.clinic_id,
+            organization_id: decoded.organization_id || null,
             is_super_admin: decoded.is_super_admin,
+            is_org_admin: !!decoded.is_org_admin,
             is_clinic_admin: decoded.is_clinic_admin
         };
         const token = jwt.sign(payloadToSign, this.jwtSecret, { expiresIn: this.jwtExpiresIn });
@@ -621,5 +638,201 @@ export class AuthController {
             this.logger.error('demoRequest error:', error);
             throw new HttpException({ success: false, error: error.message || 'Internal server error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
+    }
+
+    private async resolveUserBranches(supabase: any, user: any): Promise<{
+        organizationId: string | null;
+        branches: Array<{ clinic_id: string; name: string; branch_code: string | null; specialty: string | null; is_default: boolean }>;
+        defaultClinicId: string | null;
+    }> {
+        if (user?.is_super_admin) {
+            return { organizationId: null, branches: [], defaultClinicId: null };
+        }
+
+        let organizationId: string | null = user?.organization_id || null;
+        if (!organizationId && user?.clinic_id) {
+            const { data: clinicRow } = await supabase
+                .from('opdesk_clinics')
+                .select('organization_id')
+                .eq('id', user.clinic_id)
+                .maybeSingle();
+            organizationId = clinicRow?.organization_id || null;
+        }
+
+        const roleLower = String(user?.role || user?.user_role || '').toLowerCase();
+
+        // Org Admin: access to all active branches inside their organization
+        if (user?.is_org_admin && organizationId) {
+            const { data: orgClinics } = await supabase
+                .from('opdesk_clinics')
+                .select('id, name, branch_code, specialty, is_active, created_at')
+                .eq('organization_id', organizationId)
+                .eq('is_active', true)
+                .order('created_at', { ascending: true });
+
+            const branches = (orgClinics || []).map((c: any, idx: number) => ({
+                clinic_id: c.id,
+                name: c.name,
+                branch_code: c.branch_code || null,
+                specialty: c.specialty || null,
+                is_default: user.clinic_id ? c.id === user.clinic_id : idx === 0,
+            }));
+            const defaultBranch = branches.find((b: any) => b.is_default) || branches[0];
+            return { organizationId, branches, defaultClinicId: defaultBranch?.clinic_id || user.clinic_id || null };
+        }
+
+        // Doctor: multi-branch via opdesk_clinic_staff (default = first assigned active branch)
+        if (roleLower === 'doctor') {
+            const { data: memberships } = await supabase
+                .from('opdesk_clinic_staff')
+                .select('clinic_id, is_active, created_at')
+                .eq('user_id', user.id)
+                .eq('is_active', true)
+                .order('created_at', { ascending: true });
+
+            const orderedClinicIds: string[] = [];
+            for (const m of (memberships || [])) {
+                if (m.clinic_id && !orderedClinicIds.includes(m.clinic_id)) {
+                    orderedClinicIds.push(m.clinic_id);
+                }
+            }
+            if (orderedClinicIds.length === 0 && user.clinic_id) {
+                orderedClinicIds.push(user.clinic_id);
+            }
+
+            if (orderedClinicIds.length > 0) {
+                let clinicsQuery = supabase
+                    .from('opdesk_clinics')
+                    .select('id, name, branch_code, specialty, organization_id, is_active')
+                    .in('id', orderedClinicIds)
+                    .eq('is_active', true);
+
+                if (organizationId) {
+                    clinicsQuery = clinicsQuery.eq('organization_id', organizationId);
+                }
+
+                const { data: clinicsData } = await clinicsQuery;
+                const clinicMap = new Map<string, any>((clinicsData || []).map((c: any) => [c.id, c]));
+                const branches = orderedClinicIds
+                    .map((cid) => clinicMap.get(cid))
+                    .filter(Boolean)
+                    .map((c: any, idx: number) => ({
+                        clinic_id: c.id,
+                        name: c.name,
+                        branch_code: c.branch_code || null,
+                        specialty: c.specialty || null,
+                        is_default: idx === 0,
+                    }));
+
+                if (branches.length > 0) {
+                    return {
+                        organizationId: organizationId || clinicMap.get(branches[0].clinic_id)?.organization_id || null,
+                        branches,
+                        defaultClinicId: branches[0].clinic_id,
+                    };
+                }
+            }
+        }
+
+        // All other roles (Nurse, Lab Staff, CRO, Front Desk, single-branch Clinic Admin): locked to 1 branch
+        if (user?.clinic_id) {
+            const { data: clinicRow } = await supabase
+                .from('opdesk_clinics')
+                .select('id, name, branch_code, specialty, organization_id')
+                .eq('id', user.clinic_id)
+                .maybeSingle();
+
+            if (clinicRow) {
+                return {
+                    organizationId: organizationId || clinicRow.organization_id || null,
+                    branches: [{
+                        clinic_id: clinicRow.id,
+                        name: clinicRow.name,
+                        branch_code: clinicRow.branch_code || null,
+                        specialty: clinicRow.specialty || null,
+                        is_default: true,
+                    }],
+                    defaultClinicId: clinicRow.id,
+                };
+            }
+        }
+
+        return { organizationId, branches: [], defaultClinicId: user?.clinic_id || null };
+    }
+
+    @Post('switch-branch')
+    async switchBranch(@Headers('authorization') authHeader: string, @Body() body: { clinic_id?: string }) {
+        const decoded = this.verifyToken(authHeader);
+        const targetClinicId = body?.clinic_id;
+
+        if (decoded?.is_super_admin) {
+            throw new HttpException({ success: false, error: 'Access Denied: Super Admins cannot switch into clinic branches.' }, HttpStatus.FORBIDDEN);
+        }
+
+        if (!targetClinicId) {
+            throw new HttpException({ success: false, error: 'clinic_id is required' }, HttpStatus.BAD_REQUEST);
+        }
+
+        const roleLower = String(decoded.user_role || decoded.role || '').toLowerCase();
+        const isOrgAdmin = !!decoded.is_org_admin;
+        const isDoctor = roleLower === 'doctor';
+
+        if (!isOrgAdmin && !isDoctor) {
+            throw new HttpException({ success: false, error: 'Access Denied: Only Org Admins and Doctors can switch branches.' }, HttpStatus.FORBIDDEN);
+        }
+
+        const supabase = this.supabaseService.getClient();
+        const { data: user, error: userError } = await supabase
+            .from('opdesk_sakhi_clinic_users')
+            .select('id, email, role, first_name, last_name, clinic_id, organization_id, is_super_admin, is_org_admin, is_clinic_admin, is_active')
+            .eq('id', decoded.sub)
+            .single();
+
+        if (userError || !user || user.is_active === false) {
+            throw new HttpException({ success: false, error: 'User account is disabled or not found' }, HttpStatus.UNAUTHORIZED);
+        }
+
+        const { organizationId, branches } = await this.resolveUserBranches(supabase, user);
+        const targetBranch = branches.find((b) => b.clinic_id === targetClinicId);
+
+        if (!targetBranch) {
+            throw new HttpException({ success: false, error: 'Access Denied: You are not authorized to access this branch.' }, HttpStatus.FORBIDDEN);
+        }
+
+        const isClinicAdmin = user.is_clinic_admin || user.role === 'admin' || user.role === 'Admin';
+        const token = jwt.sign(
+            {
+                sub: user.id,
+                user_id: user.id,
+                email: user.email,
+                role: 'authenticated',
+                user_role: user.role,
+                name: [user.first_name, user.last_name].filter(Boolean).join(' ') || (user.email ? user.email.split('@')[0] : 'User'),
+                first_name: user.first_name,
+                last_name: user.last_name,
+                clinic_id: targetBranch.clinic_id,
+                organization_id: organizationId,
+                is_super_admin: false,
+                is_org_admin: !!user.is_org_admin,
+                is_clinic_admin: isClinicAdmin,
+            },
+            this.jwtSecret,
+            { expiresIn: this.jwtExpiresIn },
+        );
+
+        return {
+            success: true,
+            token,
+            data: {
+                clinic_id: targetBranch.clinic_id,
+                branch_code: targetBranch.branch_code,
+                clinic_name: targetBranch.name,
+                clinic_specialty: targetBranch.specialty,
+                organization_id: organizationId,
+                is_org_admin: !!user.is_org_admin,
+                branches,
+                token,
+            },
+        };
     }
 }

@@ -23,8 +23,10 @@ export class TenantInterceptor implements NestInterceptor {
       tenantState = {
         user_id: user.id || user.sub,
         clinic_id: user.clinic_id,
+        organization_id: user.organization_id,
         role: user.role,
         is_super_admin: user.is_super_admin,
+        is_org_admin: user.is_org_admin,
         is_clinic_admin: user.is_clinic_admin,
         raw_token,
       };

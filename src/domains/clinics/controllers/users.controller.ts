@@ -31,29 +31,95 @@ export class UsersController {
     async listClinicUsers(@Headers('authorization') authHeader: string) {
         const decoded = TenantContext.getState() || {};
 
-        if (!decoded.is_clinic_admin && !decoded.is_super_admin) {
-            throw new HttpException({ success: false, error: 'Only Clinic Admins can view the staff list' }, HttpStatus.FORBIDDEN);
+        if (!decoded.is_clinic_admin && !decoded.is_org_admin) {
+            throw new HttpException({ success: false, error: 'Only Clinic Admins or Org Admins can view the staff list' }, HttpStatus.FORBIDDEN);
         }
 
-        if (!decoded.clinic_id && !decoded.is_super_admin) {
+        if (!decoded.clinic_id && !decoded.is_org_admin) {
             throw new HttpException({ success: false, error: 'Admin is not bound to a clinic' }, HttpStatus.BAD_REQUEST);
         }
 
         const supabase = this.supabaseService.getClient();
         try {
-            const { data, error } = await supabase
+            // Find users via opdesk_clinic_staff (includes multi-branch Doctors) OR primary clinic_id / organization_id
+            let targetUserIds: string[] = [];
+            if (decoded.is_org_admin && decoded.organization_id) {
+                const { data: orgUsers, error: orgErr } = await supabase
+                    .from('opdesk_sakhi_clinic_users')
+                    .select('id, email, role, is_clinic_admin, is_org_admin, is_active, created_at, first_name, last_name, middle_name, hospital_id, phone_number, department, designation, specialization, profile_image_url, clinic_id, organization_id')
+                    .eq('organization_id', decoded.organization_id);
+                if (orgErr) throw orgErr;
+
+                const ids = (orgUsers || []).map((u: any) => u.id);
+                let staffMap = new Map<string, string[]>();
+                if (ids.length > 0) {
+                    const { data: staffRows } = await supabase
+                        .from('opdesk_clinic_staff')
+                        .select('user_id, clinic_id, is_active')
+                        .in('user_id', ids)
+                        .eq('is_active', true);
+                    for (const row of (staffRows || [])) {
+                        const arr = staffMap.get(row.user_id) || [];
+                        if (!arr.includes(row.clinic_id)) arr.push(row.clinic_id);
+                        staffMap.set(row.user_id, arr);
+                    }
+                }
+
+                const mapped = (orgUsers || []).map((u: any) => ({
+                    id: u.id,
+                    email: u.email,
+                    role: u.role,
+                    is_clinic_admin: u.is_clinic_admin,
+                    is_org_admin: !!u.is_org_admin,
+                    is_active: u.is_active !== false,
+                    created_at: u.created_at,
+                    clinic_id: u.clinic_id,
+                    organization_id: u.organization_id,
+                    assigned_clinic_ids: staffMap.get(u.id) || (u.clinic_id ? [u.clinic_id] : []),
+                    name: [u.first_name, u.last_name].filter(Boolean).join(' ') || u.email.split('@')[0],
+                    first_name: u.first_name,
+                    last_name: u.last_name,
+                    middle_name: u.middle_name,
+                    hospital_id: u.hospital_id,
+                    phone_number: u.phone_number,
+                    department: u.department,
+                    designation: u.designation,
+                    specialization: u.specialization,
+                    profile_image_url: u.profile_image_url
+                }));
+                return { success: true, data: mapped };
+            }
+
+            const { data: staffRows } = await supabase
+                .from('opdesk_clinic_staff')
+                .select('user_id')
+                .eq('clinic_id', decoded.clinic_id)
+                .eq('is_active', true);
+            targetUserIds = (staffRows || []).map((r: any) => r.user_id);
+
+            let query = supabase
                 .from('opdesk_sakhi_clinic_users')
-                .select('id, email, role, is_clinic_admin, is_active, created_at, first_name, last_name, middle_name, hospital_id, phone_number, department, designation, specialization, profile_image_url')
-                .eq('clinic_id', decoded.clinic_id);
+                .select('id, email, role, is_clinic_admin, is_org_admin, is_active, created_at, first_name, last_name, middle_name, hospital_id, phone_number, department, designation, specialization, profile_image_url, clinic_id, organization_id');
+
+            if (targetUserIds.length > 0) {
+                query = query.or(`clinic_id.eq.${decoded.clinic_id},id.in.(${targetUserIds.join(',')})`);
+            } else {
+                query = query.eq('clinic_id', decoded.clinic_id);
+            }
+
+            const { data, error } = await query;
 
             if (error) throw error;
-            const mapped = (data || []).map(u => ({
+            const mapped = (data || []).map((u: any) => ({
                 id: u.id,
                 email: u.email,
                 role: u.role,
                 is_clinic_admin: u.is_clinic_admin,
+                is_org_admin: !!u.is_org_admin,
                 is_active: u.is_active !== false,
                 created_at: u.created_at,
+                clinic_id: u.clinic_id,
+                organization_id: u.organization_id,
                 name: [u.first_name, u.last_name].filter(Boolean).join(' ') || u.email.split('@')[0],
                 first_name: u.first_name,
                 last_name: u.last_name,
@@ -76,12 +142,13 @@ export class UsersController {
     async createClinicUser(@Headers('authorization') authHeader: string, @Body() body: any) {
         const decoded = TenantContext.getState() || {};
 
-        // RBAC Enforcement: Must be a clinic admin
-        if (!decoded.is_clinic_admin) {
-            throw new HttpException({ success: false, error: 'Only Clinic Admins can create sub-accounts' }, HttpStatus.FORBIDDEN);
+        // RBAC Enforcement: Must be a clinic admin or org admin
+        if (!decoded.is_clinic_admin && !decoded.is_org_admin) {
+            throw new HttpException({ success: false, error: 'Only Clinic Admins or Org Admins can create sub-accounts' }, HttpStatus.FORBIDDEN);
         }
 
-        if (!decoded.clinic_id) {
+        const targetClinicId = (decoded.is_org_admin && body?.clinic_id) ? body.clinic_id : decoded.clinic_id;
+        if (!targetClinicId) {
             throw new HttpException({ success: false, error: 'Admin is not bound to a clinic' }, HttpStatus.BAD_REQUEST);
         }
 
@@ -102,10 +169,58 @@ export class UsersController {
 
         const supabase = this.supabaseService.getClient();
         try {
+            // Verify target clinic belongs to admin's organization when org admin specifies clinic_id
+            let orgId = decoded.organization_id || null;
+            const { data: targetClinic } = await supabase
+                .from('opdesk_clinics')
+                .select('id, organization_id')
+                .eq('id', targetClinicId)
+                .maybeSingle();
+            if (!targetClinic) {
+                throw new HttpException({ success: false, error: 'Target clinic not found' }, HttpStatus.BAD_REQUEST);
+            }
+            if (decoded.organization_id && targetClinic.organization_id !== decoded.organization_id) {
+                throw new HttpException({ success: false, error: 'Access Denied: Target clinic belongs to another organization' }, HttpStatus.FORBIDDEN);
+            }
+            orgId = targetClinic.organization_id || orgId;
+
+            const normalizedEmail = email.toLowerCase().trim();
+
+            // If email already exists as a Doctor inside the same org, assign them to this branch instead of failing
+            const { data: existingUser } = await supabase
+                .from('opdesk_sakhi_clinic_users')
+                .select('id, email, role, organization_id, clinic_id, is_active')
+                .eq('email', normalizedEmail)
+                .maybeSingle();
+
+            if (existingUser) {
+                const isSameOrgDoctor =
+                    String(existingUser.role || '').toLowerCase() === 'doctor' &&
+                    orgId &&
+                    existingUser.organization_id === orgId;
+
+                if (isSameOrgDoctor && (decoded.is_org_admin || decoded.is_clinic_admin)) {
+                    await supabase.from('opdesk_clinic_staff').upsert({
+                        user_id: existingUser.id,
+                        clinic_id: targetClinicId,
+                        role: 'Doctor',
+                        is_active: true,
+                    }, { onConflict: 'user_id, clinic_id' });
+
+                    await this.eventsQueue.add(DFO_EVENTS.USER_CREATED, new StaffEvent(
+                        targetClinicId, decoded.user_id, { action: 'assign_doctor_branch', user_id: existingUser.id }
+                    ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+
+                    return { success: true, message: 'Existing Doctor assigned to this branch', data: existingUser };
+                }
+
+                throw new HttpException({ success: false, error: 'Email already exists' }, HttpStatus.CONFLICT);
+            }
+
             // Hash password using bcrypt
             const password_hash = await bcrypt.hash(password, 10);
 
-            // Force the new user to be in the same clinic as the admin who is creating them
+            // Force the new user to be in the target clinic & org
             const payload = {
                 first_name: actualFirstName,
                 last_name: actualLastName,
@@ -116,11 +231,13 @@ export class UsersController {
                 designation: designation || null,
                 specialization: specialization || null,
                 profile_image_url: profile_image_url || null,
-                email: email.toLowerCase().trim(),
+                email: normalizedEmail,
                 password_hash,
                 role,
-                clinic_id: decoded.clinic_id,
+                clinic_id: targetClinicId,
+                organization_id: orgId,
                 is_clinic_admin: role === 'Admin',
+                is_org_admin: false,
                 is_super_admin: false,
                 is_active: true,
             };
@@ -138,7 +255,7 @@ export class UsersController {
             try {
                 await supabase.from('opdesk_clinic_staff').upsert({
                     user_id: data.id,
-                    clinic_id: decoded.clinic_id,
+                    clinic_id: targetClinicId,
                     role: role,
                     is_active: true
                 }, { onConflict: 'user_id, clinic_id' });
@@ -148,7 +265,7 @@ export class UsersController {
 
             // Emit event for cache invalidation
             await this.eventsQueue.add(DFO_EVENTS.USER_CREATED, new StaffEvent(
-                decoded.clinic_id, decoded.user_id, { action: 'create_clinic_user', user_id: data.id }
+                targetClinicId, decoded.user_id, { action: 'create_clinic_user', user_id: data.id }
             ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
 
             return { success: true, data };
@@ -500,6 +617,89 @@ export class UsersController {
         } catch (error: any) {
             if (error instanceof HttpException) throw error;
             this.logger.error(`POST /api/clinic/users/${id}/restore`, error);
+            throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    @Post(':id/branches')
+    async setDoctorBranches(@Param('id') id: string, @Body() body: { clinic_ids?: string[] }) {
+        const decoded = TenantContext.getState() || {};
+        if (!decoded.is_org_admin || !decoded.organization_id) {
+            throw new HttpException({ success: false, error: 'Access Denied: Only Org Admins can manage multi-branch doctor assignments.' }, HttpStatus.FORBIDDEN);
+        }
+
+        const clinicIds = Array.isArray(body?.clinic_ids) ? [...new Set(body.clinic_ids.filter(Boolean))] : [];
+        if (clinicIds.length === 0) {
+            throw new HttpException({ success: false, error: 'clinic_ids must contain at least one branch' }, HttpStatus.BAD_REQUEST);
+        }
+
+        const supabase = this.supabaseService.getClient();
+        try {
+            const { data: targetUser, error: userErr } = await supabase
+                .from('opdesk_sakhi_clinic_users')
+                .select('id, role, organization_id, clinic_id')
+                .eq('id', id)
+                .maybeSingle();
+
+            if (userErr) throw userErr;
+            if (!targetUser || targetUser.organization_id !== decoded.organization_id) {
+                throw new HttpException({ success: false, error: 'User not found in your organization' }, HttpStatus.NOT_FOUND);
+            }
+
+            if (String(targetUser.role || '').toLowerCase() !== 'doctor') {
+                throw new HttpException({ success: false, error: 'Only Doctors can be assigned across multiple branches.' }, HttpStatus.BAD_REQUEST);
+            }
+
+            const { data: validClinics, error: clinicsErr } = await supabase
+                .from('opdesk_clinics')
+                .select('id')
+                .eq('organization_id', decoded.organization_id)
+                .in('id', clinicIds);
+            if (clinicsErr) throw clinicsErr;
+
+            const validSet = new Set((validClinics || []).map((c: any) => c.id));
+            if (validSet.size !== clinicIds.length) {
+                throw new HttpException({ success: false, error: 'One or more clinic_ids do not belong to your organization' }, HttpStatus.FORBIDDEN);
+            }
+
+            // Upsert active assignments for selected branches
+            for (const cid of clinicIds) {
+                await supabase.from('opdesk_clinic_staff').upsert({
+                    user_id: id,
+                    clinic_id: cid,
+                    role: 'Doctor',
+                    is_active: true,
+                }, { onConflict: 'user_id, clinic_id' });
+            }
+
+            // Deactivate assignments removed from the list
+            const { data: existingRows } = await supabase
+                .from('opdesk_clinic_staff')
+                .select('clinic_id')
+                .eq('user_id', id);
+
+            for (const row of (existingRows || [])) {
+                if (!validSet.has(row.clinic_id)) {
+                    await supabase
+                        .from('opdesk_clinic_staff')
+                        .update({ is_active: false })
+                        .eq('user_id', id)
+                        .eq('clinic_id', row.clinic_id);
+                }
+            }
+
+            // Keep primary clinic_id valid
+            if (!validSet.has(targetUser.clinic_id)) {
+                await supabase
+                    .from('opdesk_sakhi_clinic_users')
+                    .update({ clinic_id: clinicIds[0] })
+                    .eq('id', id);
+            }
+
+            return { success: true, data: { user_id: id, assigned_clinic_ids: clinicIds } };
+        } catch (error: any) {
+            if (error instanceof HttpException) throw error;
+            this.logger.error(`POST /api/v1/clinics/users/${id}/branches`, error);
             throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
         }
     }

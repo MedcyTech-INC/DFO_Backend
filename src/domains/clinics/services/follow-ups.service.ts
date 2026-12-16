@@ -42,9 +42,16 @@ export class FollowUpsService {
         }
     }
 
-    async getFollowUps(clinicId: string, filters?: { patient_id?: string; date?: string; status?: string }) {
+    async getFollowUps(clinicId: string, filters?: { patient_id?: string; date?: string; status?: string; organization_id?: string }) {
         try {
-            let query = this.supabaseService.getClient()
+            const supabase = this.supabaseService.getClient();
+            let allowedClinicIds: string[] = clinicId ? [clinicId] : [];
+            if (filters?.organization_id) {
+                const { data: orgClinics } = await supabase.from('opdesk_clinics').select('id').eq('organization_id', filters.organization_id);
+                if (orgClinics && orgClinics.length > 0) allowedClinicIds = orgClinics.map((c: any) => c.id);
+            }
+
+            let query = supabase
                 .from('opdesk_follow_ups')
                 .select(`
                     *,
@@ -57,8 +64,13 @@ export class FollowUpsService {
                         )
                     )
                 `)
-                .eq('clinic_id', clinicId)
                 .order('follow_up_date', { ascending: true });
+
+            if (allowedClinicIds.length === 1) {
+                query = query.eq('clinic_id', allowedClinicIds[0]);
+            } else if (allowedClinicIds.length > 1) {
+                query = query.in('clinic_id', allowedClinicIds);
+            }
 
             if (filters?.patient_id) {
                 query = query.eq('patient_id', filters.patient_id);
