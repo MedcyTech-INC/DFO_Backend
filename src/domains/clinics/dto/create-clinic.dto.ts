@@ -1,9 +1,25 @@
-import { IsString, IsEmail, IsNotEmpty, IsIn, IsUUID, IsOptional } from 'class-validator';
+import { IsString, IsEmail, IsNotEmpty, IsIn, IsUUID, IsOptional, IsBoolean } from 'class-validator';
 
 export class CreateClinicDto {
   @IsUUID()
   @IsOptional()
   request_id?: string;
+
+  @IsUUID()
+  @IsOptional()
+  organization_id?: string;
+
+  @IsString()
+  @IsOptional()
+  organization_name?: string;
+
+  @IsString()
+  @IsOptional()
+  branch_code?: string;
+
+  @IsBoolean()
+  @IsOptional()
+  make_org_admin?: boolean;
 
   @IsString()
   @IsNotEmpty()
@@ -19,7 +35,7 @@ export class CreateClinicDto {
 
   @IsString()
   @IsNotEmpty()
-  @IsIn(['Doctor', 'CRO', 'Receptionist', 'Nurse'])
+  @IsIn(['Doctor', 'CRO', 'Receptionist', 'Nurse', 'Admin'])
   owner_role: string;
 
   @IsString()

@@ -1,5 +1,6 @@
-import { Controller, Get, UseGuards, Logger, HttpException, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Query, UseGuards, Logger, HttpException, HttpStatus } from '@nestjs/common';
 import { ClinicsSupabaseService } from '../services/clinics-supabase.service';
+import { ClinicsUtilsService } from '../services/clinics-utils.service';
 import { ClinicsAuthGuard } from '../guards/clinics-auth.guard';
 import { HierarchicalRolesGuard } from '../guards/hierarchical-roles.guard';
 import { MinRoleTier } from '../../../infrastructure/security/role-tier.decorator';
@@ -13,19 +14,25 @@ import { CONVERTED_STATUSES, LOST_STATUSES, NOT_INTERESTED_STATUSES, CRO_QUEUE_S
 export class DashboardController {
     private readonly logger = new Logger(DashboardController.name);
 
-    constructor(private readonly supabaseService: ClinicsSupabaseService) {}
+    constructor(
+        private readonly supabaseService: ClinicsSupabaseService,
+        private readonly utils: ClinicsUtilsService,
+    ) {}
 
     @Get('summary')
-    async getSummary() {
+    async getSummary(@Query('scope') scope?: string) {
         const clinic_id = TenantContext.getClinicId();
         if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
         const supabase = this.supabaseService.getClient();
         try {
+            const { ids: orgIds, branchMap } = await this.utils.getOrgClinicScope(supabase);
+            const targetIds = scope === 'org' && TenantContext.isOrgAdmin() && orgIds.length > 0 ? orgIds : [clinic_id];
+
             const { data: todayAppointments, error: apptErr } = await supabase
                 .from('opdesk_sakhi_clinic_appointments')
                 .select('*')
-                .eq('clinic_id', clinic_id)
+                .in('clinic_id', targetIds)
                 .order('appointment_date', { ascending: true })
                 .order('start_time', { ascending: true });
             if (apptErr) throw apptErr;
@@ -33,7 +40,7 @@ export class DashboardController {
             const { data: recentLeads, error: leadsError } = await supabase
                 .from('opdesk_sakhi_clinic_leads')
                 .select('*')
-                .eq('clinic_id', clinic_id)
+                .in('clinic_id', targetIds)
                 .order('date_added', { ascending: false })
                 .limit(5);
             if (leadsError) throw leadsError;
@@ -41,7 +48,7 @@ export class DashboardController {
             const { data: leadStatuses, error: funnelError } = await supabase
                 .from('opdesk_sakhi_clinic_leads')
                 .select('status')
-                .eq('clinic_id', clinic_id);
+                .in('clinic_id', targetIds);
             if (funnelError) throw funnelError;
 
             const funnelCounts = (leadStatuses || []).reduce<Record<string, number>>((acc, row) => {
@@ -51,7 +58,18 @@ export class DashboardController {
             }, {});
             const leadFunnel = Object.entries(funnelCounts).map(([status, count]) => ({ status, count }));
 
-            return { success: true, data: { todayAppointments, recentLeads, leadFunnel } };
+            const enrichedAppts = (todayAppointments || []).map((a: any) => ({
+                ...a,
+                branch_code: branchMap[a.clinic_id]?.branch_code || null,
+                branch_name: branchMap[a.clinic_id]?.name || null,
+            }));
+            const enrichedLeads = (recentLeads || []).map((l: any) => ({
+                ...l,
+                branch_code: branchMap[l.clinic_id]?.branch_code || null,
+                branch_name: branchMap[l.clinic_id]?.name || null,
+            }));
+
+            return { success: true, data: { todayAppointments: enrichedAppts, recentLeads: enrichedLeads, leadFunnel } };
         } catch (error: any) {
             if (error instanceof HttpException) throw error;
             this.logger.error('GET /api/dashboard/summary', error);
@@ -60,16 +78,17 @@ export class DashboardController {
     }
 
     @Get('cro')
-    async getCro() {
+    async getCro(@Query('scope') scope?: string) {
         const clinic_id = TenantContext.getClinicId();
         if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
         const supabase = this.supabaseService.getClient();
         try {
+            const orgIds = scope === 'org' && TenantContext.isOrgAdmin() ? await this.utils.getOrgClinicIds(supabase) : [clinic_id];
             const { data: leads, error: leadsError } = await supabase
                 .from('opdesk_sakhi_clinic_leads')
                 .select('id, status, date_added, created_at')
-                .eq('clinic_id', clinic_id);
+                .in('clinic_id', orgIds);
             if (leadsError) throw leadsError;
             const startOfMonth = new Date();
             startOfMonth.setUTCDate(1); startOfMonth.setUTCHours(0, 0, 0, 0);

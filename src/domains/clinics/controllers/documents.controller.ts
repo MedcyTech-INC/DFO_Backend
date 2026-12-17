@@ -93,8 +93,9 @@ export class DocumentsController {
 
         try {
             const supabase = this.supabaseService.getClient();
+            const orgClinicIds = await this.utils.getOrgClinicIds(supabase);
 
-            // Validate patient ownership if patient_id is provided
+            // Validate patient ownership within organization
             if (patient_id) {
                 if (!this.isValidUUID(patient_id)) {
                     throw new HttpException({ success: false, error: 'Invalid patient ID format' }, HttpStatus.BAD_REQUEST);
@@ -109,8 +110,8 @@ export class DocumentsController {
                     throw new HttpException({ success: false, error: 'Patient not found' }, HttpStatus.NOT_FOUND);
                 }
 
-                if (patient.clinic_id !== clinic_id) {
-                    this.logger.warn(`SECURITY: Cross-tenant patient access attempt in /register. User clinic: ${clinic_id}, Patient clinic: ${patient.clinic_id}`);
+                if (!orgClinicIds.includes(patient.clinic_id)) {
+                    this.logger.warn(`SECURITY: Cross-org patient access attempt in /register. User clinic: ${clinic_id}, Patient clinic: ${patient.clinic_id}`);
                     throw new HttpException({ success: false, error: 'Forbidden' }, HttpStatus.FORBIDDEN);
                 }
             }
@@ -295,8 +296,9 @@ export class DocumentsController {
 
         try {
             const supabase = this.supabaseService.getClient();
+            const orgClinicIds = await this.utils.getOrgClinicIds(supabase);
 
-            // 1. Fetch document and verify ownership
+            // 1. Fetch document and verify org ownership
             const { data: document, error: docError } = await supabase
                 .from('opdesk_sakhi_clinic_documents')
                 .select('clinic_id, file_path, status, name')
@@ -308,8 +310,8 @@ export class DocumentsController {
                 throw new HttpException({ success: false, error: 'Document unavailable or access denied' }, HttpStatus.NOT_FOUND);
             }
 
-            if (document.clinic_id !== clinic_id) {
-                this.logger.warn(`SECURITY: Cross-tenant document resolve attempt. User clinic: ${clinic_id}, Doc clinic: ${document.clinic_id}`);
+            if (!orgClinicIds.includes(document.clinic_id)) {
+                this.logger.warn(`SECURITY: Cross-org document resolve attempt. User clinic: ${clinic_id}, Doc clinic: ${document.clinic_id}`);
                 throw new HttpException({ success: false, error: 'Document unavailable or access denied' }, HttpStatus.FORBIDDEN);
             }
 
@@ -393,7 +395,9 @@ export class DocumentsController {
         try {
             const supabase = this.supabaseService.getClient();
 
-            // 1. Fetch document and verify ownership
+            const orgClinicIds = await this.utils.getOrgClinicIds(supabase);
+
+            // 1. Fetch document and verify org ownership
             const { data: document, error: docError } = await supabase
                 .from('opdesk_sakhi_clinic_documents')
                 .select('clinic_id, status')
@@ -408,13 +412,12 @@ export class DocumentsController {
                 throw new HttpException({ success: false, error: 'Document is already assigned' }, HttpStatus.CONFLICT);
             }
 
-            if (document.clinic_id !== clinic_id) {
-                // Potential cross-tenant access attempt
-                this.logger.warn(`SECURITY: Cross-tenant document access attempt. User clinic: ${clinic_id}, Doc clinic: ${document.clinic_id}`);
+            if (!orgClinicIds.includes(document.clinic_id)) {
+                this.logger.warn(`SECURITY: Cross-org document access attempt. User clinic: ${clinic_id}, Doc clinic: ${document.clinic_id}`);
                 throw new HttpException({ success: false, error: 'Forbidden' }, HttpStatus.FORBIDDEN);
             }
 
-            // 2. Fetch target patient and verify ownership
+            // 2. Fetch target patient and verify org ownership
             const { data: patient, error: patientError } = await supabase
                 .from('opdesk_sakhi_clinic_patients')
                 .select('clinic_id')
@@ -425,9 +428,8 @@ export class DocumentsController {
                 throw new HttpException({ success: false, error: 'Patient not found' }, HttpStatus.NOT_FOUND);
             }
 
-            if (patient.clinic_id !== clinic_id) {
-                // Potential cross-tenant access attempt
-                this.logger.warn(`SECURITY: Cross-tenant patient access attempt. User clinic: ${clinic_id}, Patient clinic: ${patient.clinic_id}`);
+            if (!orgClinicIds.includes(patient.clinic_id)) {
+                this.logger.warn(`SECURITY: Cross-org patient access attempt. User clinic: ${clinic_id}, Patient clinic: ${patient.clinic_id}`);
                 throw new HttpException({ success: false, error: 'Forbidden' }, HttpStatus.FORBIDDEN);
             }
 
@@ -566,8 +568,9 @@ export class DocumentsController {
 
         try {
             const supabase = this.supabaseService.getClient();
+            const orgClinicIds = await this.utils.getOrgClinicIds(supabase);
 
-            // 1. Fetch document and verify ownership
+            // 1. Fetch document and verify org ownership
             const { data: document, error: docError } = await supabase
                 .from('opdesk_sakhi_clinic_documents')
                 .select('clinic_id, file_path')
@@ -578,8 +581,8 @@ export class DocumentsController {
                 throw new HttpException({ success: false, error: 'Document not found' }, HttpStatus.NOT_FOUND);
             }
 
-            if (document.clinic_id !== clinic_id) {
-                this.logger.warn(`SECURITY: Cross-tenant document delete attempt. User clinic: ${clinic_id}, Doc clinic: ${document.clinic_id}`);
+            if (!orgClinicIds.includes(document.clinic_id)) {
+                this.logger.warn(`SECURITY: Cross-org document delete attempt. User clinic: ${clinic_id}, Doc clinic: ${document.clinic_id}`);
                 throw new HttpException({ success: false, error: 'Forbidden' }, HttpStatus.FORBIDDEN);
             }
 

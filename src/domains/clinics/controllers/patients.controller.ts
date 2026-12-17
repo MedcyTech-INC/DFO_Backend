@@ -73,8 +73,11 @@ export class PatientsController {
             }
 
             const supabase = this.supabaseService.getClient();
-            const useOrgScope = listScope === 'org' || (listScope === undefined && TenantContext.isOrgAdmin() && !clinic_id);
-            const allowedClinicIds = useOrgScope ? await this.getOrgClinicIds(supabase) : (clinic_id ? [clinic_id] : []);
+            const hasSearch = Boolean((q && q.trim()) || (phone && phone.trim()));
+            const useOrgScope = listScope === 'org' || hasSearch || (listScope === undefined && TenantContext.isOrgAdmin() && !clinic_id);
+            const { ids: orgIds, branchMap } = await this.utils.getOrgClinicScope(supabase);
+            const allowedClinicIds = useOrgScope ? orgIds : (clinic_id ? [clinic_id] : []);
+            const summaryClinicIds = (listScope === 'org' && TenantContext.isOrgAdmin()) ? orgIds : (clinic_id ? [clinic_id] : orgIds);
             const pageNum = Math.max(1, Number(page) || 1);
             const limitNum = Math.max(1, Math.min(200, Number(limit) || 20));
             const from = (pageNum - 1) * limitNum;
@@ -128,10 +131,10 @@ export class PatientsController {
                     const curMonthEnd = `${String(nextCurY).padStart(4, '0')}-${String(nextCurM).padStart(2, '0')}-01`;
 
                     const scope = (qBuilder: any) => (
-                        allowedClinicIds.length === 1
-                            ? qBuilder.eq('clinic_id', allowedClinicIds[0])
-                            : allowedClinicIds.length > 1
-                                ? qBuilder.in('clinic_id', allowedClinicIds)
+                        summaryClinicIds.length === 1
+                            ? qBuilder.eq('clinic_id', summaryClinicIds[0])
+                            : summaryClinicIds.length > 1
+                                ? qBuilder.in('clinic_id', summaryClinicIds)
                                 : qBuilder
                     );
 
@@ -149,7 +152,11 @@ export class PatientsController {
                     ]);
 
                     if (listRes.error) throw listRes.error;
-                    const data = listRes.data ?? [];
+                    const data = (listRes.data ?? []).map((p: any) => ({
+                        ...p,
+                        branch_code: branchMap[p.clinic_id]?.branch_code || null,
+                        branch_name: branchMap[p.clinic_id]?.name || null,
+                    }));
                     const totalFiltered = listRes.count ?? data.length;
 
                     return {
@@ -858,10 +865,22 @@ export class PatientsController {
 
                 const supabase = this.supabaseService.getClient();
                 try {
+                    const orgClinicIds = await this.utils.getOrgClinicIds(supabase);
+                    const { data: patientRow } = await supabase
+                        .from('opdesk_sakhi_clinic_patients')
+                        .select('id, clinic_id')
+                        .eq('id', id)
+                        .in('clinic_id', orgClinicIds)
+                        .maybeSingle();
+
+                    if (!patientRow) {
+                        throw new HttpException({ success: false, error: 'Patient not found in organization' }, HttpStatus.NOT_FOUND);
+                    }
+
                     const { error } = await supabase.from('opdesk_sakhi_clinic_patient_vitals')
                         .delete()
                         .eq('id', vitalId)
-                        .eq('patient_id', id); // Vitals table does not have clinic_id, isolated via patient_id which belongs to clinic
+                        .eq('patient_id', id);
                     if (error) throw error;
 
                     // Audit Log

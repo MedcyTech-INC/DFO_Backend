@@ -1,5 +1,6 @@
 import { Injectable, Logger, HttpException, HttpStatus } from '@nestjs/common';
 import { ClinicsSupabaseService } from './clinics-supabase.service';
+import { ClinicsUtilsService } from './clinics-utils.service';
 import { TenantContext } from '../../../infrastructure/context/tenant.context';
 import { SaveIvfCaseSheetDto } from '../dto/ivf-save.dto';
 
@@ -7,29 +8,40 @@ import { SaveIvfCaseSheetDto } from '../dto/ivf-save.dto';
 export class ClinicsIvfService {
     private readonly logger = new Logger(ClinicsIvfService.name);
 
-    constructor(private readonly supabaseService: ClinicsSupabaseService) {}
+    constructor(
+        private readonly supabaseService: ClinicsSupabaseService,
+        private readonly utils: ClinicsUtilsService,
+    ) {}
 
     async getCaseSheet(patientId: string) {
         const clinicId = TenantContext.getClinicId();
         if (!clinicId) throw new HttpException('Tenant context missing', HttpStatus.BAD_REQUEST);
 
         const client = this.supabaseService.getClient() as any;
+        const orgClinicIds = await this.utils.getOrgClinicIds(client);
 
-        // 1. Get Active Cycle
-        const { data: cycle, error: cycleError } = await client
-            .from('opdesk_sakhi_ivf_cycles')
-            .select('id')
-            .eq('patient_id', patientId)
-            .eq('clinic_id', clinicId)
-            .eq('status', 'ACTIVE')
-            .eq('is_deleted', false)
-            .maybeSingle();
-
-        // Fetch patient for demographics
+        // Fetch patient for demographics & enforce org isolation
         const { data: patient } = await client
             .from('opdesk_sakhi_clinic_patients')
-            .select('name, age, gender, extra_details')
+            .select('name, age, gender, extra_details, clinic_id')
             .eq('id', patientId)
+            .in('clinic_id', orgClinicIds)
+            .maybeSingle();
+
+        if (!patient) {
+            throw new HttpException('Patient not found in organization', HttpStatus.NOT_FOUND);
+        }
+
+        // 1. Get Active Cycle across organization branches
+        const { data: cycle, error: cycleError } = await client
+            .from('opdesk_sakhi_ivf_cycles')
+            .select('id, clinic_id')
+            .eq('patient_id', patientId)
+            .in('clinic_id', orgClinicIds)
+            .eq('status', 'ACTIVE')
+            .eq('is_deleted', false)
+            .order('created_at', { ascending: false })
+            .limit(1)
             .maybeSingle();
 
         const femalePartner = patient?.extra_details?.ivf_female_partner || {};
@@ -118,15 +130,29 @@ export class ClinicsIvfService {
         }
 
         const client = this.supabaseService.getClient() as any;
+        const orgClinicIds = await this.utils.getOrgClinicIds(client);
 
-        // 1. Get or Create Active Cycle
+        const { data: patientCheck } = await client
+            .from('opdesk_sakhi_clinic_patients')
+            .select('id, clinic_id')
+            .eq('id', patientId)
+            .in('clinic_id', orgClinicIds)
+            .maybeSingle();
+
+        if (!patientCheck) {
+            throw new HttpException('Patient not found in organization', HttpStatus.NOT_FOUND);
+        }
+
+        // 1. Get or Create Active Cycle across organization branches
         let { data: cycle, error: cycleError } = await client
             .from('opdesk_sakhi_ivf_cycles')
-            .select('id')
+            .select('id, clinic_id')
             .eq('patient_id', patientId)
-            .eq('clinic_id', clinicId)
+            .in('clinic_id', orgClinicIds)
             .eq('status', 'ACTIVE')
             .eq('is_deleted', false)
+            .order('created_at', { ascending: false })
+            .limit(1)
             .maybeSingle();
 
         if (cycleError && cycleError.code !== 'PGRST116') {

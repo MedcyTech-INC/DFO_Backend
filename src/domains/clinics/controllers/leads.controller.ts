@@ -37,10 +37,10 @@ export class LeadsController {
         if (!clinic_id && !TenantContext.isOrgAdmin()) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
         const supabase = this.supabaseService.getClient();
+        const { ids: orgIds, branchMap } = await this.utils.getOrgClinicScope(supabase);
         let allowedClinicIds: string[] = clinic_id ? [clinic_id] : [];
-        if (scope === 'org' && TenantContext.isOrgAdmin() && TenantContext.getOrganizationId()) {
-            const { data: orgClinics } = await supabase.from('opdesk_clinics').select('id').eq('organization_id', TenantContext.getOrganizationId());
-            if (orgClinics && orgClinics.length > 0) allowedClinicIds = orgClinics.map((c: any) => c.id);
+        if (scope === 'org' && TenantContext.isOrgAdmin() && orgIds.length > 0) {
+            allowedClinicIds = orgIds;
         }
 
         const pageNum = Number(page);
@@ -68,7 +68,14 @@ export class LeadsController {
             
             const { data, error, count } = await query;
             if (error) throw error;
-            const decryptedData = data?.map(lead => ({ ...lead, problem: this.encryption.decrypt(lead.problem), treatment_suggested: this.encryption.decrypt(lead.treatment_suggested), treatment_doctor: this.encryption.decrypt(lead.treatment_doctor) }));
+            const decryptedData = data?.map(lead => ({
+                ...lead,
+                branch_code: branchMap[lead.clinic_id]?.branch_code || null,
+                branch_name: branchMap[lead.clinic_id]?.name || null,
+                problem: this.encryption.decrypt(lead.problem),
+                treatment_suggested: this.encryption.decrypt(lead.treatment_suggested),
+                treatment_doctor: this.encryption.decrypt(lead.treatment_doctor)
+            }));
             return { success: true, data: { items: decryptedData ?? [], pagination: { page: pageNum, limit: limitNum, total: count ?? data?.length ?? 0 } } };
         } catch (error: any) {
             if (error instanceof HttpException) throw error;

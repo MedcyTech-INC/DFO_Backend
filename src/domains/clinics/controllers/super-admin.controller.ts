@@ -25,7 +25,18 @@ export class SuperAdminController {
 
     @Post('clinics')
     async createClinic(@Req() req: any, @Body() body: CreateClinicDto) {
-        const { clinic_name, owner_name, owner_email, owner_role, request_id, specialty } = body;
+        const {
+            clinic_name,
+            owner_name,
+            owner_email,
+            owner_role,
+            request_id,
+            specialty,
+            organization_id,
+            organization_name,
+            branch_code,
+            make_org_admin,
+        } = body;
         const supabase = this.supabaseService.getClient();
         const super_admin_id = req.user?.sub;
 
@@ -34,6 +45,52 @@ export class SuperAdminController {
         }
 
         try {
+            // 1. Resolve or create Organization so zero orphan clinics are created
+            let resolvedOrgId: string | null = organization_id || null;
+            const normalizedBranchCode = branch_code ? branch_code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '') : null;
+
+            if (resolvedOrgId) {
+                const { data: orgRow } = await supabase
+                    .from('opdesk_organizations')
+                    .select('id')
+                    .eq('id', resolvedOrgId)
+                    .maybeSingle();
+                if (!orgRow) {
+                    throw new HttpException({ success: false, error: 'Selected organization not found' }, HttpStatus.BAD_REQUEST);
+                }
+
+                if (normalizedBranchCode) {
+                    const { data: dupBranch } = await supabase
+                        .from('opdesk_clinics')
+                        .select('id')
+                        .eq('organization_id', resolvedOrgId)
+                        .eq('branch_code', normalizedBranchCode)
+                        .maybeSingle();
+                    if (dupBranch) {
+                        throw new HttpException({ success: false, error: `Branch code '${normalizedBranchCode}' already exists in this organization` }, HttpStatus.CONFLICT);
+                    }
+                }
+            } else {
+                const orgDisplayName = (organization_name || clinic_name || '').trim();
+                const { data: existingOrg } = await supabase
+                    .from('opdesk_organizations')
+                    .select('id')
+                    .ilike('name', orgDisplayName)
+                    .maybeSingle();
+
+                if (existingOrg) {
+                    resolvedOrgId = existingOrg.id;
+                } else {
+                    const { data: createdOrg, error: orgErr } = await supabase
+                        .from('opdesk_organizations')
+                        .insert({ name: orgDisplayName, is_active: true })
+                        .select('id')
+                        .single();
+                    if (orgErr) throw orgErr;
+                    resolvedOrgId = createdOrg.id;
+                }
+            }
+
             const idempotency_key = request_id || uuidv4();
             const tempPassword = 'Temporary123!';
             const password_hash = await bcrypt.hash(tempPassword, 10);
@@ -90,12 +147,37 @@ export class SuperAdminController {
                 this.logger.log(`Idempotent hit for clinic creation request ${idempotency_key}`);
             }
 
-            // Update clinic with specialty if provided
-            if (specialty && rpcData?.clinic_id) {
+            // Stamp organization_id, branch_code, specialty on clinic & org link on owner
+            if (rpcData?.clinic_id) {
+                const clinicPatch: any = { organization_id: resolvedOrgId };
+                if (specialty) clinicPatch.specialty = specialty;
+                if (normalizedBranchCode) clinicPatch.branch_code = normalizedBranchCode;
+
                 try {
-                    await supabase.from('opdesk_clinics').update({ specialty }).eq('id', rpcData.clinic_id);
+                    await supabase.from('opdesk_clinics').update(clinicPatch).eq('id', rpcData.clinic_id);
                 } catch (err) {
-                    this.logger.error('Failed to update clinic specialty', err);
+                    this.logger.error('Failed to update clinic org/branch metadata', err);
+                }
+
+                if (rpcData?.admin_id) {
+                    try {
+                        await supabase
+                            .from('opdesk_sakhi_clinic_users')
+                            .update({
+                                organization_id: resolvedOrgId,
+                                ...(make_org_admin ? { is_org_admin: true } : {}),
+                            })
+                            .eq('id', rpcData.admin_id);
+
+                        await supabase.from('opdesk_clinic_staff').upsert({
+                            user_id: rpcData.admin_id,
+                            clinic_id: rpcData.clinic_id,
+                            role,
+                            is_active: true,
+                        }, { onConflict: 'user_id, clinic_id' });
+                    } catch (err) {
+                        this.logger.error('Failed to sync owner org/staff link', err);
+                    }
                 }
             }
 
@@ -103,8 +185,8 @@ export class SuperAdminController {
                 success: true, 
                 message: isIdempotent ? 'Clinic already created (idempotent request)' : 'Clinic and Admin created successfully',
                 data: {
-                    clinic: { id: rpcData.clinic_id, name: clinic_name, specialty },
-                    admin: { id: rpcData.admin_id, name: owner_name, email: owner_email, role, clinic_id: rpcData.clinic_id, is_clinic_admin: true }
+                    clinic: { id: rpcData.clinic_id, name: clinic_name, specialty, organization_id: resolvedOrgId, branch_code: normalizedBranchCode },
+                    admin: { id: rpcData.admin_id, name: owner_name, email: owner_email, role, clinic_id: rpcData.clinic_id, organization_id: resolvedOrgId, is_clinic_admin: true, is_org_admin: Boolean(make_org_admin) }
                 } 
             };
         } catch (error: any) {

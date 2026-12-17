@@ -46,9 +46,27 @@ export class FollowUpsService {
         try {
             const supabase = this.supabaseService.getClient();
             let allowedClinicIds: string[] = clinicId ? [clinicId] : [];
+            const branchMap: Record<string, { name: string; branch_code: string | null }> = {};
             if (filters?.organization_id) {
-                const { data: orgClinics } = await supabase.from('opdesk_clinics').select('id').eq('organization_id', filters.organization_id);
-                if (orgClinics && orgClinics.length > 0) allowedClinicIds = orgClinics.map((c: any) => c.id);
+                const { data: orgClinics } = await supabase
+                    .from('opdesk_clinics')
+                    .select('id, name, branch_code')
+                    .eq('organization_id', filters.organization_id);
+                if (orgClinics && orgClinics.length > 0) {
+                    allowedClinicIds = orgClinics.map((c: any) => c.id);
+                    for (const c of orgClinics) {
+                        branchMap[c.id] = { name: c.name, branch_code: c.branch_code || null };
+                    }
+                }
+            } else if (clinicId) {
+                const { data: singleClinic } = await supabase
+                    .from('opdesk_clinics')
+                    .select('id, name, branch_code')
+                    .eq('id', clinicId)
+                    .maybeSingle();
+                if (singleClinic) {
+                    branchMap[singleClinic.id] = { name: singleClinic.name, branch_code: singleClinic.branch_code || null };
+                }
             }
 
             let query = supabase
@@ -87,6 +105,8 @@ export class FollowUpsService {
 
             const mappedData = data.map((f: any) => ({
                 ...f,
+                branch_code: branchMap[f.clinic_id]?.branch_code || null,
+                branch_name: branchMap[f.clinic_id]?.name || null,
                 patient: f.patient ? {
                     ...f.patient,
                     fullname: f.patient.name || 'Unknown Patient',

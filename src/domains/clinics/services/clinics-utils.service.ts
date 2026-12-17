@@ -1,10 +1,68 @@
 import { Injectable } from '@nestjs/common';
 import { SupabaseClient } from '@supabase/supabase-js';
+import { TenantContext } from '../../../infrastructure/context/tenant.context';
+
+export interface OrgClinicBranchInfo {
+    id: string;
+    name: string;
+    branch_code: string | null;
+}
 
 @Injectable()
 export class ClinicsUtilsService {
     private readonly uhidMutexByYear = new Map<number, Promise<void>>();
     private readonly highWaterByClient = new WeakMap<object, Map<number, number>>();
+
+    /**
+     * Resolves all clinic_ids belonging to the current tenant's organization,
+     * plus a lookup map of { id, name, branch_code } for branch tagging.
+     */
+    async getOrgClinicScope(supabase: SupabaseClient): Promise<{
+        ids: string[];
+        branchMap: Record<string, OrgClinicBranchInfo>;
+        organizationId: string | null;
+    }> {
+        const clinicId = TenantContext.getClinicId();
+        let orgId = TenantContext.getOrganizationId() || null;
+
+        if (!orgId && clinicId) {
+            const { data: clinicRow } = await supabase
+                .from('opdesk_clinics')
+                .select('organization_id')
+                .eq('id', clinicId)
+                .maybeSingle();
+            orgId = clinicRow?.organization_id || null;
+        }
+
+        if (orgId) {
+            const { data: orgClinics } = await supabase
+                .from('opdesk_clinics')
+                .select('id, name, branch_code')
+                .eq('organization_id', orgId);
+
+            if (orgClinics && orgClinics.length > 0) {
+                const branchMap: Record<string, OrgClinicBranchInfo> = {};
+                const ids: string[] = [];
+                for (const c of orgClinics) {
+                    ids.push(c.id);
+                    branchMap[c.id] = {
+                        id: c.id,
+                        name: c.name,
+                        branch_code: c.branch_code || null,
+                    };
+                }
+                return { ids, branchMap, organizationId: orgId };
+            }
+        }
+
+        const fallbackIds = clinicId ? [clinicId] : [];
+        return { ids: fallbackIds, branchMap: {}, organizationId: orgId };
+    }
+
+    async getOrgClinicIds(supabase: SupabaseClient): Promise<string[]> {
+        const { ids } = await this.getOrgClinicScope(supabase);
+        return ids;
+    }
 
     isUuid(value: string): boolean {
         return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(value);

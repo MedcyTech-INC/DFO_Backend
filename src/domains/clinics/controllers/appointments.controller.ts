@@ -43,10 +43,10 @@ export class AppointmentsController {
         const supabase = this.supabaseService.getClient();
 
         try {
+            const { ids: orgIds, branchMap } = await this.utils.getOrgClinicScope(supabase);
             let allowedClinicIds: string[] = clinic_id ? [clinic_id] : [];
-            if (scope === 'org' && TenantContext.isOrgAdmin() && TenantContext.getOrganizationId()) {
-                const { data: orgClinics } = await supabase.from('opdesk_clinics').select('id').eq('organization_id', TenantContext.getOrganizationId());
-                if (orgClinics && orgClinics.length > 0) allowedClinicIds = orgClinics.map((c: any) => c.id);
+            if (scope === 'org' && TenantContext.isOrgAdmin() && orgIds.length > 0) {
+                allowedClinicIds = orgIds;
             }
 
             const pageNum = parseInt(page, 10);
@@ -88,7 +88,13 @@ export class AppointmentsController {
             const { data, count, error } = await query.order('appointment_date', { ascending: false }).order('start_time', { ascending: false }).range(start, end);
             if (error) throw error;
 
-            return { success: true, data: data || [], meta: { page: pageNum, limit: limitNum, total: count || 0 } };
+            const enriched = (data || []).map((row: any) => ({
+                ...row,
+                branch_code: branchMap[row.clinic_id]?.branch_code || null,
+                branch_name: branchMap[row.clinic_id]?.name || null,
+            }));
+
+            return { success: true, data: enriched, meta: { page: pageNum, limit: limitNum, total: count || 0 } };
         } catch (error: any) {
             this.logger.error('GET /api/v1/clinics/appointments', error);
             throw new HttpException({ success: false, error: 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);

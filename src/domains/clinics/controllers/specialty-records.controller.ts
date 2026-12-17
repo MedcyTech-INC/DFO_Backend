@@ -1,10 +1,14 @@
 import { Controller, Get, Put, Param, Body, Req, UseGuards, HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
 import { ClinicsAuthGuard } from '../guards/clinics-auth.guard';
 import { PermissionsGuard } from '../guards/permissions.guard';
 import { ClinicsIvfService } from '../services/clinics-ivf.service';
 import { ClinicsSupabaseService } from '../services/clinics-supabase.service';
 import { SaveIvfCaseSheetDto } from '../dto/ivf-save.dto';
 import { Permissions } from '../../../infrastructure/security/permissions.decorator';
+import { DFO_EVENTS } from '../../../infrastructure/events/event-constants';
+import { PatientEvent } from '../../../infrastructure/events/event-payloads';
 
 @Controller('api/v1/clinics/specialty-records')
 @UseGuards(ClinicsAuthGuard, PermissionsGuard)
@@ -14,6 +18,7 @@ export class SpecialtyRecordsController {
     constructor(
         private readonly ivfService: ClinicsIvfService,
         private readonly supabaseService: ClinicsSupabaseService,
+        @InjectQueue('dfo_events_queue') private readonly eventsQueue: Queue,
     ) {}
 
     /**
@@ -65,7 +70,14 @@ export class SpecialtyRecordsController {
         await this.verifyClinicSpecialty(req.user?.clinic_id, 'IVF');
 
         try {
-            return await this.ivfService.getCaseSheet(patientId);
+            const result = await this.ivfService.getCaseSheet(patientId);
+            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                req.user?.clinic_id, req.user?.sub, patientId, {
+                    action: 'view_ivf_case_sheet',
+                    acting_clinic_id: req.user?.clinic_id,
+                }
+            ), { attempts: 3 });
+            return result;
         } catch (error) {
             this.logger.error(`Error in getIvfRecord: ${error.message}`);
             throw new HttpException(
@@ -90,7 +102,14 @@ export class SpecialtyRecordsController {
         await this.verifyClinicSpecialty(req.user?.clinic_id, 'IVF');
 
         try {
-            return await this.ivfService.saveCaseSheet(patientId, payload);
+            const result = await this.ivfService.saveCaseSheet(patientId, payload);
+            await this.eventsQueue.add(DFO_EVENTS.PATIENT_UPDATED, new PatientEvent(
+                req.user?.clinic_id, req.user?.sub, patientId, {
+                    action: 'save_ivf_case_sheet',
+                    acting_clinic_id: req.user?.clinic_id,
+                }
+            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            return result;
         } catch (error) {
             this.logger.error(`Error in saveIvfRecord: ${error.message}`);
             throw new HttpException(

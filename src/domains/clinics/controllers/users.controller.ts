@@ -242,7 +242,11 @@ export class UsersController {
                 is_active: true,
             };
 
-            const { data, error } = await supabase.from('opdesk_sakhi_clinic_users').insert([payload]).select('*').single();
+            const { data, error } = await supabase
+                .from('opdesk_sakhi_clinic_users')
+                .insert([payload])
+                .select('id, email, role, is_clinic_admin, is_org_admin, is_active, created_at, first_name, last_name, middle_name, hospital_id, phone_number, department, designation, specialization, profile_image_url, clinic_id, organization_id')
+                .single();
 
             if (error) {
                 if (error.code === '23505') { // Unique violation
@@ -369,9 +373,9 @@ export class UsersController {
     ) {
         const decoded = TenantContext.getState() || {};
 
-        // RBAC Enforcement: Must be a clinic admin
-        if (!decoded.is_clinic_admin) {
-            throw new HttpException({ success: false, error: 'Only Clinic Admins can edit team members' }, HttpStatus.FORBIDDEN);
+        // RBAC Enforcement: Must be a Clinic Admin or Org Admin
+        if (!decoded.is_clinic_admin && !decoded.is_org_admin) {
+            throw new HttpException({ success: false, error: 'Only Clinic or Org Admins can edit team members' }, HttpStatus.FORBIDDEN);
         }
 
         if (!decoded.clinic_id) {
@@ -381,10 +385,10 @@ export class UsersController {
         const supabase = this.supabaseService.getClient();
 
         try {
-            // Ensure the user being edited belongs to the same clinic
+            // Ensure the user being edited belongs to the same clinic (or org for Org Admin)
             const { data: targetUser, error: targetError } = await supabase
                 .from('opdesk_sakhi_clinic_users')
-                .select('clinic_id, is_clinic_admin, role')
+                .select('clinic_id, organization_id, is_clinic_admin, is_org_admin, role')
                 .eq('id', id)
                 .single();
 
@@ -392,13 +396,19 @@ export class UsersController {
                 throw new HttpException({ success: false, error: 'User not found' }, HttpStatus.NOT_FOUND);
             }
 
-            if (targetUser.clinic_id !== decoded.clinic_id) {
+            const sameOrg = Boolean(decoded.is_org_admin && decoded.organization_id && targetUser.organization_id === decoded.organization_id);
+            if (!sameOrg && targetUser.clinic_id !== decoded.clinic_id) {
                 throw new HttpException({ success: false, error: 'Cannot edit users outside your clinic' }, HttpStatus.FORBIDDEN);
             }
 
-            // Prevent editing another clinic admin (unless needed, but usually safe to prevent)
-            if (targetUser.is_clinic_admin && decoded.user_id !== id) {
-                throw new HttpException({ success: false, error: 'Cannot modify another Clinic Admin' }, HttpStatus.FORBIDDEN);
+            // Prevent editing another admin unless caller is Org Admin
+            if ((targetUser.is_clinic_admin || targetUser.is_org_admin) && decoded.user_id !== id && !decoded.is_org_admin) {
+                throw new HttpException({ success: false, error: 'Cannot modify another Admin' }, HttpStatus.FORBIDDEN);
+            }
+
+            // Prevent self-role escalation
+            if (body?.role && decoded.user_id === id && body.role !== targetUser.role) {
+                throw new HttpException({ success: false, error: 'Cannot change your own role' }, HttpStatus.FORBIDDEN);
             }
 
             const {
@@ -460,7 +470,7 @@ export class UsersController {
                 .from('opdesk_sakhi_clinic_users')
                 .update(updatePayload)
                 .eq('id', id)
-                .select('*')
+                .select('id, email, role, is_clinic_admin, is_org_admin, is_active, created_at, first_name, last_name, middle_name, hospital_id, phone_number, department, designation, specialization, profile_image_url, clinic_id, organization_id')
                 .single();
 
             if (error) {
