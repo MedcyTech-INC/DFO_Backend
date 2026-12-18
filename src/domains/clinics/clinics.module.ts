@@ -15,6 +15,7 @@ import { QmsNotificationProcessor } from './services/qms-notification.processor'
 import { AnalyticsService } from './services/analytics.service';
 import { ClinicsIvfService } from './services/clinics-ivf.service';
 import { FollowUpsService } from './services/follow-ups.service';
+import { BillingService } from './services/billing.service';
 import { SlotEngineService } from './services/slot-engine.service';
 import { QmsGateway } from './gateways/qms.gateway';
 
@@ -50,6 +51,7 @@ import { AnalyticsController } from './controllers/analytics.controller';
 import { ClinicsController } from './controllers/clinics.controller';
 import { SpecialtyRecordsController } from './controllers/specialty-records.controller';
 import { FollowUpsController } from './controllers/follow-ups.controller';
+import { BillingController } from './controllers/billing.controller';
 
 // Feature Modules
 import { AwsModule } from '../../infrastructure/aws/aws.module';
@@ -80,6 +82,7 @@ import { BullModule } from '@nestjs/bullmq';
         SchedulesService,
         ClinicsIvfService,
         FollowUpsService,
+        BillingService,
     ],
     controllers: [
         AppointmentsController,
@@ -106,6 +109,7 @@ import { BullModule } from '@nestjs/bullmq';
         ClinicsController,
         SpecialtyRecordsController,
         FollowUpsController,
+        BillingController,
     ],
     exports: [
         ClinicsSupabaseService,
@@ -117,6 +121,7 @@ import { BullModule } from '@nestjs/bullmq';
         SchedulesService,
         ClinicsIvfService,
         FollowUpsService,
+        BillingService,
     ],
 })
 export class ClinicsModule {}

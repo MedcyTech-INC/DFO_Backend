@@ -3,6 +3,12 @@ import dns from 'dns';
 
 // Resilient DNS resolution to prevent local ISP DNS hijacking of Supabase Cloudflare Anycast endpoints
 if (process.env.NODE_ENV !== 'production') {
+  process.on('unhandledRejection', (reason: any) => {
+    const msg = String(reason?.message || reason || '');
+    if (msg.includes('Connection is closed') || msg.includes('ECONNREFUSED')) {
+      return; // Allow running without Redis in local development
+    }
+  });
   const originalDnsLookup = dns.lookup;
   (dns as any).lookup = (hostname: string, options: any, callback: any) => {
     if (typeof options === 'function') {

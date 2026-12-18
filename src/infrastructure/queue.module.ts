@@ -20,6 +20,7 @@ import { ConfigService } from '@nestjs/config';
                         tls: configService.get<string>('REDIS_TLS') === 'true' ? {} : undefined,
                         maxRetriesPerRequest: null,
                         enableReadyCheck: false,
+                        ...(process.env.NODE_ENV !== 'production' ? { lazyConnect: true, retryStrategy: () => 30000 } : {}),
                     },
                 };
             },
