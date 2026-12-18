@@ -29,8 +29,8 @@ export class JanmasethuMaintenanceService {
             // 1. Check & Apply Support Tickets schema
             await this.ensureSupportTicketsTable();
 
-            // 2. BullMQ Reset (Fixes corrupted repeat keys)
-            await this.cleanupQueues();
+            // 2. BullMQ Reset (non-blocking in dev so startup doesn't hang without Redis)
+            void this.cleanupQueues();
 
             // 3. Dependency-Safe Seeding (Transactional Flow)
             // Skipped: Legacy dfo_ tables are deprecated and clinics domain handles this now

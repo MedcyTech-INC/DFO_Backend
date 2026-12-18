@@ -25,8 +25,12 @@ export class AnalyticsWorker extends WorkerHost implements OnModuleInit {
         super();
     }
 
-    // Schedule the recurring job on startup
-    async onModuleInit() {
+    // Schedule the recurring job on startup (non-blocking so HTTP server boots even if Redis is offline)
+    onModuleInit() {
+        void this.initScheduler();
+    }
+
+    private async initScheduler() {
         this.logger.log('📅 Initializing Analytics Scheduler (60s cycle)...');
 
         // Remove existing jobs to avoid duplicates on restart
