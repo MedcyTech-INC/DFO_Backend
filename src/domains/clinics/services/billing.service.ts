@@ -35,7 +35,7 @@ const DEFAULT_CATALOG = [
 export class BillingService {
     private readonly logger = new Logger(BillingService.name);
 
-    constructor(private readonly supabaseService: ClinicsSupabaseService) {}
+    constructor(private readonly supabaseService: ClinicsSupabaseService) { }
 
     private computeLineTotal(row: BillingLedgerRowDto): number {
         const qty = Number(row.quantity || 0);
@@ -49,24 +49,34 @@ export class BillingService {
     async getLedger(clinicId: string, filters: { status?: string; search?: string }) {
         const client = this.supabaseService.getClient();
         let query = client
-            .from('billing_ledger')
+            .from('opdesk_billing_dump')
             .select('*')
-            .eq('clinic_id', clinicId)
-            .order('created_at', { ascending: false });
-
-        if (filters.status && filters.status !== 'all') {
-            query = query.eq('status', filters.status);
-        }
-        if (filters.search) {
-            query = query.or(`patient_name.ilike.%${filters.search}%,service_name.ilike.%${filters.search}%,invoice_number.ilike.%${filters.search}%`);
-        }
+            .order('ingested_at', { ascending: false })
+            .limit(1000);
 
         const { data, error } = await query;
         if (error) {
             this.logger.warn(`getLedger query failed: ${error.message}`);
             return { success: false, data: [], error: error.message };
         }
-        return { success: true, data: data || [] };
+        const normalized = (data || []).map((r: any) => ({
+            id: r.id,
+            invoice_number: r.invoice_number || r.bill_id || r.invoice_no || String(r.id || '').slice(0, 8),
+            patient_id: r.patient_id || null,
+            patient_name: r.patient_name || r.patient || r.name || 'Patient',
+            service_name: r.service_name || r.service || r.item || r.treatment || r.description || 'OP Billing',
+            category: r.billing_category || r.category || r.department || 'General',
+            quantity: Number(r.quantity || 1),
+            unit_price: Number(r.unit_price || r.price || r.amount || r.total || 0),
+            discount_pct: Number(r.discount_pct || r.discount || 0),
+            tax_pct: Number(r.tax_pct || r.tax || 0),
+            line_total: Number(r.line_total || r.total_amount || r.total || r.amount || 0),
+            paid_amount: Number(r.paid_amount || r.paid || 0),
+            status: (String(r.status || r.payment_status || 'paid').toLowerCase() as any),
+            payment_mode: (String(r.payment_mode || r.mode || '').toLowerCase() as any) || '',
+            notes: r.notes || '',
+        }));
+        return { success: true, data: normalized };
     }
 
     async batchUpsert(clinicId: string, dto: BatchUpsertBillingDto) {
@@ -74,9 +84,8 @@ export class BillingService {
 
         if (dto.deleted_ids?.length) {
             const { error: delError } = await client
-                .from('billing_ledger')
+                .from('opdesk_billing_dump')
                 .delete()
-                .eq('clinic_id', clinicId)
                 .in('id', dto.deleted_ids);
             if (delError) {
                 return { success: false, error: delError.message };
@@ -92,7 +101,6 @@ export class BillingService {
             const paidAmount = row.status === BillingPaymentStatus.PAID ? lineTotal : Number(row.paid_amount || 0);
             return {
                 ...(row.id ? { id: row.id } : {}),
-                clinic_id: clinicId,
                 invoice_number: row.invoice_number || `INV-${Date.now().toString().slice(-6)}`,
                 patient_id: row.patient_id || null,
                 patient_name: row.patient_name,
@@ -112,7 +120,7 @@ export class BillingService {
         });
 
         const { data, error } = await client
-            .from('billing_ledger')
+            .from('opdesk_billing_dump')
             .upsert(payload, { onConflict: 'id' })
             .select();
 
@@ -127,9 +135,8 @@ export class BillingService {
     async recordPayment(clinicId: string, dto: RecordBillingPaymentDto) {
         const client = this.supabaseService.getClient();
         const { data: existing, error: fetchError } = await client
-            .from('billing_ledger')
+            .from('opdesk_billing_dump')
             .select('*')
-            .eq('clinic_id', clinicId)
             .eq('id', dto.invoice_id)
             .single();
 
@@ -143,14 +150,13 @@ export class BillingService {
             newPaid >= total ? BillingPaymentStatus.PAID : newPaid > 0 ? BillingPaymentStatus.PARTIAL : BillingPaymentStatus.UNPAID;
 
         const { data, error } = await client
-            .from('billing_ledger')
+            .from('opdesk_billing_dump')
             .update({
                 paid_amount: newPaid,
                 status,
                 payment_mode: dto.mode,
                 updated_at: new Date().toISOString(),
             })
-            .eq('clinic_id', clinicId)
             .eq('id', dto.invoice_id)
             .select()
             .single();
