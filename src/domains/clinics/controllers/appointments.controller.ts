@@ -1025,81 +1025,90 @@ export class AppointmentsController {
                 return { reconciled_count: 0, completed: 0, no_show: 0, canceled: 0 };
             }
 
-            let completedCount = 0;
-            let noShowCount = 0;
-            let canceledCount = 0;
+            const patientIds = Array.from(new Set(staleAppts.map((a: any) => a.patient_id).filter(Boolean)));
+            const patientsWithClinicalData = new Set<string>();
+
+            if (patientIds.length > 0) {
+                const [notesRes, rxRes, vitalsRes] = await Promise.all([
+                    supabase.from('opdesk_sakhi_clinical_notes')
+                        .select('patient_id')
+                        .eq('clinic_id', clinic_id)
+                        .in('patient_id', patientIds),
+                    supabase.from('opdesk_sakhi_clinic_prescriptions')
+                        .select('patient_id')
+                        .eq('clinic_id', clinic_id)
+                        .in('patient_id', patientIds),
+                    supabase.from('opdesk_sakhi_clinic_patient_vitals')
+                        .select('patient_id')
+                        .in('patient_id', patientIds),
+                ]);
+                for (const r of notesRes.data || []) patientsWithClinicalData.add(r.patient_id);
+                for (const r of rxRes.data || []) patientsWithClinicalData.add(r.patient_id);
+                for (const r of vitalsRes.data || []) patientsWithClinicalData.add(r.patient_id);
+            }
+
+            const completedIds: string[] = [];
+            const checkedInNoShowIds: string[] = [];
+            const unattendedNoShowIds: string[] = [];
+            const slotDecrements: any[] = [];
 
             for (const appt of staleAppts) {
-                let hasClinicalData = false;
-
-                if (appt.patient_id) {
-                    const [notesRes, rxRes, vitalsRes] = await Promise.all([
-                        supabase.from('opdesk_sakhi_clinical_notes')
-                            .select('id')
-                            .eq('clinic_id', clinic_id)
-                            .eq('patient_id', appt.patient_id)
-                            .limit(1),
-                        supabase.from('opdesk_sakhi_clinic_prescriptions')
-                            .select('id')
-                            .eq('clinic_id', clinic_id)
-                            .eq('patient_id', appt.patient_id)
-                            .limit(1),
-                        supabase.from('opdesk_sakhi_clinic_patient_vitals')
-                            .select('id')
-                            .eq('patient_id', appt.patient_id)
-                            .limit(1)
-                    ]);
-
-                    if ((notesRes.data && notesRes.data.length > 0) || (rxRes.data && rxRes.data.length > 0) || (vitalsRes.data && vitalsRes.data.length > 0)) {
-                        hasClinicalData = true;
-                    }
-                }
-
+                const hasClinicalData = Boolean(appt.patient_id && patientsWithClinicalData.has(appt.patient_id));
                 if (hasClinicalData) {
-                    await supabase
-                        .from('opdesk_sakhi_clinic_appointments')
-                        .update({
-                            status: 'Completed',
-                            queue_status: 'COMPLETED',
-                            completed_at: new Date().toISOString()
-                        })
-                        .eq('id', appt.id)
-                        .eq('clinic_id', clinic_id);
-                    completedCount++;
+                    completedIds.push(appt.id);
                 } else if (appt.status === 'Checked-In' || appt.status === 'Arrived' || appt.status === 'In-Consultation') {
-                    await supabase
-                        .from('opdesk_sakhi_clinic_appointments')
+                    checkedInNoShowIds.push(appt.id);
+                    if (appt.doctor_id && appt.appointment_date && appt.start_time) slotDecrements.push(appt);
+                } else {
+                    unattendedNoShowIds.push(appt.id);
+                    if (appt.doctor_id && appt.appointment_date && appt.start_time) slotDecrements.push(appt);
+                }
+            }
+
+            const nowIso = new Date().toISOString();
+            const updateOps: PromiseLike<any>[] = [];
+            if (completedIds.length > 0) {
+                updateOps.push(
+                    supabase.from('opdesk_sakhi_clinic_appointments')
+                        .update({ status: 'Completed', queue_status: 'COMPLETED', completed_at: nowIso })
+                        .in('id', completedIds)
+                        .eq('clinic_id', clinic_id)
+                );
+            }
+            if (checkedInNoShowIds.length > 0) {
+                updateOps.push(
+                    supabase.from('opdesk_sakhi_clinic_appointments')
                         .update({
                             status: 'No Show',
                             queue_status: 'NO_SHOW',
                             cancellation_reason: 'Auto-closed: Unfinalized previous shift check-in',
-                            cancelled_at: new Date().toISOString()
+                            cancelled_at: nowIso,
                         })
-                        .eq('id', appt.id)
-                        .eq('clinic_id', clinic_id);
-                    
-                    if (appt.doctor_id && appt.appointment_date && appt.start_time) {
-                        await this.utils.decrementSlotBooking(supabase, appt.doctor_id, appt.appointment_date, appt.start_time);
-                    }
-                    noShowCount++;
-                } else {
-                    await supabase
-                        .from('opdesk_sakhi_clinic_appointments')
+                        .in('id', checkedInNoShowIds)
+                        .eq('clinic_id', clinic_id)
+                );
+            }
+            if (unattendedNoShowIds.length > 0) {
+                updateOps.push(
+                    supabase.from('opdesk_sakhi_clinic_appointments')
                         .update({
                             status: 'No Show',
                             queue_status: 'NO_SHOW',
                             cancellation_reason: 'Auto-closed: Unattended scheduled appointment',
-                            cancelled_at: new Date().toISOString()
+                            cancelled_at: nowIso,
                         })
-                        .eq('id', appt.id)
-                        .eq('clinic_id', clinic_id);
-
-                    if (appt.doctor_id && appt.appointment_date && appt.start_time) {
-                        await this.utils.decrementSlotBooking(supabase, appt.doctor_id, appt.appointment_date, appt.start_time);
-                    }
-                    canceledCount++;
-                }
+                        .in('id', unattendedNoShowIds)
+                        .eq('clinic_id', clinic_id)
+                );
             }
+            await Promise.all(updateOps);
+            for (const appt of slotDecrements) {
+                await this.utils.decrementSlotBooking(supabase, appt.doctor_id, appt.appointment_date, appt.start_time);
+            }
+
+            const completedCount = completedIds.length;
+            const noShowCount = checkedInNoShowIds.length;
+            const canceledCount = unattendedNoShowIds.length;
 
             this.logger.log(`Reconciled ${staleAppts.length} stale appointments for clinic ${clinic_id} (Completed: ${completedCount}, No Show: ${noShowCount}, Canceled/Other: ${canceledCount})`);
             return {

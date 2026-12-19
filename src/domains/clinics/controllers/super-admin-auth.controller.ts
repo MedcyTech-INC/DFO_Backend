@@ -122,6 +122,8 @@ export class SuperAdminAuthController {
         }
     }
 
+    @UseGuards(ThrottlerGuard)
+    @Throttle({ default: { limit: 5, ttl: 60000 } })
     @Post('signup')
     async signup(@Body() body: any) {
         try {

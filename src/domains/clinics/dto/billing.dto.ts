@@ -1,4 +1,4 @@
-import { IsArray, IsEnum, IsNumber, IsOptional, IsString, Min, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsEnum, IsIn, IsNumber, IsOptional, IsString, Max, Min, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export enum BillingPaymentStatus {
@@ -50,6 +50,7 @@ export class BillingLedgerRowDto {
     @IsOptional()
     @IsNumber()
     @Min(0)
+    @Max(15)
     discount_pct?: number;
 
     @IsOptional()
@@ -110,4 +111,50 @@ export class RecordBillingPaymentDto {
     @IsOptional()
     @IsString()
     reference_no?: string;
+}
+
+export class UpsertServiceCatalogItemDto {
+    @IsOptional()
+    @IsString()
+    id?: string;
+
+    @IsString()
+    @IsIn(['PACKAGE', 'TREATMENT', 'ADDON'])
+    item_kind: 'PACKAGE' | 'TREATMENT' | 'ADDON';
+
+    @IsString()
+    service_type: string;
+
+    @IsString()
+    service_name: string;
+
+    @IsNumber()
+    @Min(0)
+    service_cost: number;
+
+    @IsOptional()
+    @IsNumber()
+    @Min(0)
+    @Max(15)
+    max_discount_pct?: number;
+
+    @IsOptional()
+    @IsNumber()
+    @Min(0)
+    tax_pct?: number;
+
+    @IsOptional()
+    @IsBoolean()
+    is_billable?: boolean;
+
+    @IsOptional()
+    @IsBoolean()
+    is_active?: boolean;
+}
+
+export class BulkUpsertServiceCatalogDto {
+    @IsArray()
+    @ValidateNested({ each: true })
+    @Type(() => UpsertServiceCatalogItemDto)
+    items: UpsertServiceCatalogItemDto[];
 }

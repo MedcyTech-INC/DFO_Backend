@@ -55,6 +55,23 @@ export class PatientsController {
         return ids.length > 0 ? ids : (clinic_id ? [clinic_id] : []);
     }
 
+    private async assertPatientInOrg(supabase: any, patientId: string): Promise<string[]> {
+        if (!this.utils.isUuid(patientId)) {
+            throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
+        }
+        const orgClinicIds = await this.getOrgClinicIds(supabase);
+        const { data: patient } = await supabase
+            .from('opdesk_sakhi_clinic_patients')
+            .select('id, clinic_id')
+            .eq('id', patientId)
+            .in('clinic_id', orgClinicIds)
+            .maybeSingle();
+        if (!patient) {
+            throw new HttpException({ success: false, error: 'Patient not found in organization' }, HttpStatus.NOT_FOUND);
+        }
+        return orgClinicIds;
+    }
+
     @Get()
     async list(
         @Query('phone') phone?: string,
@@ -777,7 +794,7 @@ export class PatientsController {
                             .select('condition_name, status, clinic_id')
                             .eq('patient_id', id).in('clinic_id', orgClinicIds),
                         supabase.from('opdesk_sakhi_clinic_treatments')
-                            .select('id, treatment_name, description, status, clinic_id, parent_treatment_id')
+                            .select('id, treatment_name, description, status, clinic_id, parent_treatment_id, cost, service_catalog_id, is_package_included')
                             .eq('patient_id', id).in('clinic_id', orgClinicIds)
                             .in('status', ['PLANNED', 'IN_PROGRESS'])
                     ]);
@@ -807,6 +824,7 @@ export class PatientsController {
 
                 const supabase = this.supabaseService.getClient();
                 try {
+                    await this.assertPatientInOrg(supabase, id);
                     const items = Array.isArray(body)
                         ? body
                         : (Array.isArray(body?.vitals) ? body.vitals : [body]);
@@ -911,6 +929,7 @@ export class PatientsController {
                     if (!body?.allergy_name) {
                         throw new HttpException({ success: false, error: 'allergy_name is required' }, HttpStatus.BAD_REQUEST);
                     }
+                    await this.assertPatientInOrg(supabase, id);
 
                     const payload = {
                         patient_id: id,
@@ -1025,6 +1044,7 @@ export class PatientsController {
                     if (!body?.condition_name) {
                         throw new HttpException({ success: false, error: 'condition_name is required' }, HttpStatus.BAD_REQUEST);
                     }
+                    await this.assertPatientInOrg(supabase, id);
 
                     // Check for duplicate active conditions
                     const { data: existingConditions } = await supabase.from('opdesk_sakhi_clinic_medical_history')
@@ -1297,6 +1317,7 @@ export class PatientsController {
                 const supabase = this.supabaseService.getClient();
                 try {
                     if (!body?.note) throw new HttpException({ success: false, error: 'note is required' }, HttpStatus.BAD_REQUEST);
+                    await this.assertPatientInOrg(supabase, id);
                     const payload = this.utils.sanitizePayload({ clinic_id, patient_id: id, author_id: this.utils.isUuid(body?.doctor_id) ? body.doctor_id : null, note: body.note });
                     const { data, error } = await supabase.from('opdesk_sakhi_clinic_patient_notes').insert(payload).select().single();
                     if (error) throw error;
@@ -1340,6 +1361,7 @@ export class PatientsController {
                 const supabase = this.supabaseService.getClient();
                 try {
                     if (!body?.doctor_id) throw new HttpException({ success: false, error: 'doctor_id is required' }, HttpStatus.BAD_REQUEST);
+                    await this.assertPatientInOrg(supabase, id);
                     const payload = this.utils.sanitizePayload({ clinic_id, patient_id: id, doctor_id: body.doctor_id, appointment_id: body.appointment_id, subjective: body.subjective, objective: body.objective, assessment: body.assessment, plan: body.plan });
                     const { data, error } = await supabase.from('opdesk_sakhi_clinical_notes').insert(payload).select().single();
                     if (error) throw error;
@@ -1491,11 +1513,44 @@ export class PatientsController {
 
                 const supabase = this.supabaseService.getClient();
                 try {
-                    if (!body?.treatment_name) throw new HttpException({ success: false, error: 'treatment_name is required' }, HttpStatus.BAD_REQUEST);
+                    const orgClinicIds = await this.assertPatientInOrg(supabase, id);
+                    const { organizationId } = await this.utils.getOrgClinicScope(supabase);
+                    const isPackageIncluded = Boolean(body?.is_package_included);
+
+                    let resolvedName = body?.treatment_name ? String(body.treatment_name).trim() : '';
+                    let resolvedCost: number | null = body?.cost !== undefined && body?.cost !== null ? Number(body.cost) : null;
+                    let resolvedCategory = body?.service_type || 'Treatment';
+                    let resolvedTaxPct = 0;
+                    let isBillable = true;
+                    const catalogId = this.utils.isUuid(body?.service_catalog_id) ? body.service_catalog_id : null;
+
+                    if (catalogId && organizationId) {
+                        const { data: catItem } = await supabase
+                            .from('opdesk_org_service_catalog')
+                            .select('id, service_name, service_type, service_cost, tax_pct, is_billable')
+                            .eq('id', catalogId)
+                            .eq('organization_id', organizationId)
+                            .eq('is_active', true)
+                            .maybeSingle();
+
+                        if (!catItem) {
+                            throw new HttpException({ success: false, error: 'Catalog service not found in organization' }, HttpStatus.BAD_REQUEST);
+                        }
+                        resolvedName = catItem.service_name;
+                        resolvedCategory = catItem.service_type || 'Treatment';
+                        resolvedTaxPct = Number(catItem.tax_pct || 0);
+                        isBillable = catItem.is_billable !== false;
+                        resolvedCost = isPackageIncluded ? 0 : Number(catItem.service_cost || 0);
+                    } else if (isPackageIncluded) {
+                        resolvedCost = 0;
+                    }
+
+                    if (!resolvedName) {
+                        throw new HttpException({ success: false, error: 'treatment_name or service_catalog_id is required' }, HttpStatus.BAD_REQUEST);
+                    }
 
                     // Parent Validation (allow linking to a parent treatment in another branch of the SAME org)
                     if (this.utils.isUuid(body.parent_treatment_id)) {
-                        const orgClinicIds = await this.getOrgClinicIds(supabase);
                         const { data: parent, error: parentError } = await supabase.from('opdesk_sakhi_clinic_treatments')
                             .select('id')
                             .eq('id', body.parent_treatment_id)
@@ -1511,20 +1566,54 @@ export class PatientsController {
                     const payload = this.utils.sanitizePayload({
                         clinic_id,
                         patient_id: id,
-                        doctor_id: this.utils.isUuid(body.doctor_id) ? body.doctor_id : null,
-                        treatment_name: body.treatment_name,
+                        doctor_id: this.utils.isUuid(body.doctor_id) ? body.doctor_id : TenantContext.getUserId(),
+                        treatment_name: resolvedName,
                         description: body.description,
                         status: body.status || 'PLANNED',
-                        cost: body.cost || null,
+                        cost: resolvedCost,
+                        service_catalog_id: catalogId,
+                        is_package_included: isPackageIncluded,
                         parent_treatment_id: this.utils.isUuid(body.parent_treatment_id) ? body.parent_treatment_id : null
                     });
 
                     const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments').insert(payload).select().single();
                     if (error) throw error;
 
+                    // Auto-push 1-to-1 unpaid row into billing_ledger if billable & not included in package
+                    if (isBillable && !isPackageIncluded && resolvedCost !== null && resolvedCost > 0) {
+                        try {
+                            const { data: patientRow } = await supabase
+                                .from('opdesk_sakhi_clinic_patients')
+                                .select('name')
+                                .eq('id', id)
+                                .maybeSingle();
+
+                            const lineTotal = Math.round(resolvedCost * (1 + resolvedTaxPct / 100) * 100) / 100;
+                            await supabase.from('billing_ledger').insert({
+                                clinic_id,
+                                treatment_id: data.id,
+                                invoice_number: `INV-${Date.now().toString().slice(-6)}`,
+                                patient_id: id,
+                                patient_name: patientRow?.name || 'Patient',
+                                service_name: resolvedName,
+                                category: resolvedCategory,
+                                quantity: 1,
+                                unit_price: resolvedCost,
+                                discount_pct: 0,
+                                tax_pct: resolvedTaxPct,
+                                line_total: lineTotal,
+                                paid_amount: 0,
+                                status: 'unpaid',
+                                updated_at: new Date().toISOString(),
+                            });
+                        } catch (billErr: any) {
+                            this.logger.warn(`Auto-billing sync skipped for treatment ${data.id}: ${billErr?.message}`);
+                        }
+                    }
+
                     const actor_id = TenantContext.getUserId();
                     await this.eventsQueue.add(DFO_EVENTS.TREATMENT_CREATED, new PatientEvent(
-                        clinic_id, actor_id, id, { action: 'create_treatment', treatment_id: data.id }
+                        clinic_id, actor_id, id, { action: 'create_treatment', treatment_id: data.id, service_catalog_id: catalogId, is_package_included: isPackageIncluded }
                     ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
 
                     return { success: true, data };
@@ -1584,6 +1673,27 @@ export class PatientsController {
                         }
                     }
 
+                    // Check linked billing_ledger row for paid/partial protection
+                    let linkedLedger: any = null;
+                    try {
+                        const { data: ledgerRow } = await supabase
+                            .from('billing_ledger')
+                            .select('id, status, unit_price, tax_pct, discount_pct, quantity, notes')
+                            .eq('treatment_id', treatmentId)
+                            .maybeSingle();
+                        linkedLedger = ledgerRow || null;
+                    } catch {
+                        linkedLedger = null;
+                    }
+
+                    const isLedgerPaidOrPartial = linkedLedger && (linkedLedger.status === 'paid' || linkedLedger.status === 'partial');
+                    if (isLedgerPaidOrPartial && (body.treatment_name !== undefined || body.cost !== undefined)) {
+                        throw new HttpException(
+                            { success: false, error: 'Cannot modify treatment name or cost after payment has been recorded in Billing.' },
+                            HttpStatus.CONFLICT,
+                        );
+                    }
+
                     const payload = this.utils.sanitizePayload({
                         treatment_name: body.treatment_name,
                         description: body.description,
@@ -1599,6 +1709,43 @@ export class PatientsController {
                         .in('clinic_id', orgClinicIds)
                         .select().single();
                     if (error) throw error;
+
+                    // Sync linked billing_ledger row
+                    if (linkedLedger) {
+                        try {
+                            if (body.status === 'CANCELLED') {
+                                if (linkedLedger.status === 'unpaid') {
+                                    await supabase
+                                        .from('billing_ledger')
+                                        .update({ status: 'void', updated_at: new Date().toISOString() })
+                                        .eq('id', linkedLedger.id);
+                                } else if (isLedgerPaidOrPartial) {
+                                    const flagNote = [linkedLedger.notes, '[Treatment Cancelled - Refund/Void Review Needed]'].filter(Boolean).join(' | ');
+                                    await supabase
+                                        .from('billing_ledger')
+                                        .update({ notes: flagNote, updated_at: new Date().toISOString() })
+                                        .eq('id', linkedLedger.id);
+                                }
+                            } else if (linkedLedger.status === 'unpaid' && (body.treatment_name !== undefined || body.cost !== undefined)) {
+                                const newUnitPrice = body.cost !== undefined ? Number(body.cost) : Number(linkedLedger.unit_price || 0);
+                                const qty = Number(linkedLedger.quantity || 1);
+                                const disc = Number(linkedLedger.discount_pct || 0);
+                                const tax = Number(linkedLedger.tax_pct || 0);
+                                const newLineTotal = Math.round(qty * newUnitPrice * (1 - disc / 100) * (1 + tax / 100) * 100) / 100;
+                                await supabase
+                                    .from('billing_ledger')
+                                    .update({
+                                        service_name: data.treatment_name,
+                                        unit_price: newUnitPrice,
+                                        line_total: newLineTotal,
+                                        updated_at: new Date().toISOString(),
+                                    })
+                                    .eq('id', linkedLedger.id);
+                            }
+                        } catch (syncErr: any) {
+                            this.logger.warn(`Billing ledger sync on updateTreatment failed: ${syncErr?.message}`);
+                        }
+                    }
 
                     if (body.status === 'COMPLETED' && body.cascade_children === true && openChildren.length > 0) {
                         const childIds = openChildren.map((c: any) => c.id);

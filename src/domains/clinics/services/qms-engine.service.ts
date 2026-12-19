@@ -206,37 +206,52 @@ export class QmsEngineService {
 
             if (error || !staleAppts || staleAppts.length === 0) return;
 
+            const patientIds = Array.from(new Set(staleAppts.map((a: any) => a.patient_id).filter(Boolean)));
+            const patientsWithClinicalData = new Set<string>();
+
+            if (patientIds.length > 0) {
+                const [notes, rx, vitals] = await Promise.all([
+                    supabase.from('opdesk_sakhi_clinical_notes').select('patient_id').in('patient_id', patientIds),
+                    supabase.from('opdesk_sakhi_clinic_prescriptions').select('patient_id').in('patient_id', patientIds),
+                    supabase.from('opdesk_sakhi_clinic_patient_vitals').select('patient_id').in('patient_id', patientIds),
+                ]);
+                for (const r of notes.data || []) patientsWithClinicalData.add(r.patient_id);
+                for (const r of rx.data || []) patientsWithClinicalData.add(r.patient_id);
+                for (const r of vitals.data || []) patientsWithClinicalData.add(r.patient_id);
+            }
+
+            const completedIds: string[] = [];
+            const noShowIds: string[] = [];
             for (const appt of staleAppts) {
-                try {
-                    let hasClinicalData = false;
-                    if (appt.patient_id) {
-                        const [notes, rx, vitals] = await Promise.all([
-                            supabase.from('opdesk_sakhi_clinical_notes').select('id').eq('patient_id', appt.patient_id).limit(1),
-                            supabase.from('opdesk_sakhi_clinic_prescriptions').select('id').eq('patient_id', appt.patient_id).limit(1),
-                            supabase.from('opdesk_sakhi_clinic_patient_vitals').select('id').eq('patient_id', appt.patient_id).limit(1)
-                        ]);
-                        hasClinicalData = Boolean((notes.data && notes.data.length > 0) || (rx.data && rx.data.length > 0) || (vitals.data && vitals.data.length > 0));
-                    }
-
-                    const nextStatus = hasClinicalData ? 'Completed' : 'No Show';
-                    const nextQueueStatus = hasClinicalData ? 'COMPLETED' : 'NO_SHOW';
-
-                    const updatePayload: any = {
-                        status: nextStatus,
-                        queue_status: nextQueueStatus,
-                        cancellation_reason: hasClinicalData ? undefined : 'Auto-closed: Unfinalized previous shift check-in',
-                    };
-                    if (hasClinicalData) {
-                        updatePayload.completed_at = new Date().toISOString();
-                    } else {
-                        updatePayload.cancelled_at = new Date().toISOString();
-                    }
-
-                    await supabase.from('opdesk_sakhi_clinic_appointments').update(updatePayload).eq('id', appt.id);
-                } catch (innerErr: any) {
-                    this.logger.error(`Failed to reconcile stale appointment ${appt.id}: ${innerErr.message}`);
+                if (appt.patient_id && patientsWithClinicalData.has(appt.patient_id)) {
+                    completedIds.push(appt.id);
+                } else {
+                    noShowIds.push(appt.id);
                 }
             }
+
+            const nowIso = new Date().toISOString();
+            const updates: PromiseLike<any>[] = [];
+            if (completedIds.length > 0) {
+                updates.push(
+                    supabase.from('opdesk_sakhi_clinic_appointments')
+                        .update({ status: 'Completed', queue_status: 'COMPLETED', completed_at: nowIso })
+                        .in('id', completedIds)
+                );
+            }
+            if (noShowIds.length > 0) {
+                updates.push(
+                    supabase.from('opdesk_sakhi_clinic_appointments')
+                        .update({
+                            status: 'No Show',
+                            queue_status: 'NO_SHOW',
+                            cancellation_reason: 'Auto-closed: Unfinalized previous shift check-in',
+                            cancelled_at: nowIso,
+                        })
+                        .in('id', noShowIds)
+                );
+            }
+            await Promise.all(updates);
             this.logger.log(`Sweeper reconciled ${staleAppts.length} past-date open appointments`);
         } catch (e: any) {
             this.logger.error(`Error in sweepStaleAppointments: ${e.message}`);
