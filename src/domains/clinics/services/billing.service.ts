@@ -51,7 +51,7 @@ export class BillingService {
         let query = client
             .from('opdesk_billing_dump')
             .select('*')
-            .order('ingested_at', { ascending: false })
+            .order('app_date', { ascending: false, nullsFirst: false })
             .limit(1000);
 
         const { data, error } = await query;
@@ -74,6 +74,7 @@ export class BillingService {
             paid_amount: Number(r.paid_amount || r.paid || 0),
             status: (String(r.status || r.payment_status || 'paid').toLowerCase() as any),
             payment_mode: (String(r.payment_mode || r.mode || '').toLowerCase() as any) || '',
+            bill_date: r.app_date || r.bill_date || r.billing_date || r.invoice_date || r.visit_date || r.date || r.created_at || r.ingested_at || null,
             notes: r.notes || '',
         }));
         return { success: true, data: normalized };
