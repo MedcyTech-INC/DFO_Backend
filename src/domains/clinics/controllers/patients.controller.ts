@@ -222,10 +222,11 @@ export class PatientsController {
                     const cleanMobile = formatPhoneNumber(mobileStr);
 
                     // Allow multiple family members to share the same mobile number.
-                    // Only block exact duplicates where both name AND mobile match within the same clinic.
+                    // Only block exact duplicates where both name AND mobile match across the organization.
                     // Using .limit(1) instead of .maybeSingle() to safely handle pre-existing duplicates in the DB.
+                    const orgClinicIds = await this.getOrgClinicIds(supabase);
                     const { data: exactDuplicates, error: existingError } = await supabase
-                        .from('opdesk_sakhi_clinic_patients').select('id').eq('clinic_id', clinic_id).eq('mobile', cleanMobile).ilike('name', name).limit(1);
+                        .from('opdesk_sakhi_clinic_patients').select('id').in('clinic_id', orgClinicIds).eq('mobile', cleanMobile).ilike('name', name).limit(1);
                     if (existingError) throw existingError;
                     if (exactDuplicates && exactDuplicates.length > 0) {
                         throw new HttpException({ success: false, error: 'A patient with this exact name and mobile number already exists' }, HttpStatus.CONFLICT);
@@ -976,11 +977,12 @@ export class PatientsController {
                         return { success: true, message: 'No updates provided' };
                     }
 
+                    const orgClinicIds = await this.assertPatientInOrg(supabase, id);
                     const { data, error } = await supabase.from('opdesk_sakhi_clinic_allergies')
                         .update(updates)
                         .eq('id', allergyId)
                         .eq('patient_id', id)
-                        .eq('clinic_id', clinic_id)
+                        .in('clinic_id', orgClinicIds)
                         .select().single();
                     if (error) throw error;
 
@@ -1009,11 +1011,12 @@ export class PatientsController {
 
                 const supabase = this.supabaseService.getClient();
                 try {
+                    const orgClinicIds = await this.assertPatientInOrg(supabase, id);
                     const { error } = await supabase.from('opdesk_sakhi_clinic_allergies')
                         .delete()
                         .eq('id', allergyId)
                         .eq('patient_id', id)
-                        .eq('clinic_id', clinic_id);
+                        .in('clinic_id', orgClinicIds);
                     if (error) throw error;
 
                     // Audit Log
@@ -1044,13 +1047,13 @@ export class PatientsController {
                     if (!body?.condition_name) {
                         throw new HttpException({ success: false, error: 'condition_name is required' }, HttpStatus.BAD_REQUEST);
                     }
-                    await this.assertPatientInOrg(supabase, id);
+                    const orgClinicIds = await this.assertPatientInOrg(supabase, id);
 
                     // Check for duplicate active conditions
                     const { data: existingConditions } = await supabase.from('opdesk_sakhi_clinic_medical_history')
                         .select('id')
                         .eq('patient_id', id)
-                        .eq('clinic_id', clinic_id)
+                        .in('clinic_id', orgClinicIds)
                         .eq('condition_name', body.condition_name)
                         .eq('status', 'ACTIVE');
 
@@ -1095,11 +1098,12 @@ export class PatientsController {
 
                 const supabase = this.supabaseService.getClient();
                 try {
+                    const orgClinicIds = await this.assertPatientInOrg(supabase, id);
                     const { error } = await supabase.from('opdesk_sakhi_clinic_medical_history')
                         .delete()
                         .eq('id', historyId)
                         .eq('patient_id', id)
-                        .eq('clinic_id', clinic_id);
+                        .in('clinic_id', orgClinicIds);
                     if (error) throw error;
 
                     // Audit Log
@@ -1127,11 +1131,12 @@ export class PatientsController {
 
                 const supabase = this.supabaseService.getClient();
                 try {
+                    const orgClinicIds = await this.assertPatientInOrg(supabase, id);
                     const { data, error } = await supabase.from('opdesk_sakhi_clinic_medical_history')
                         .update({ status: 'RESOLVED' })
                         .eq('id', historyId)
                         .eq('patient_id', id)
-                        .eq('clinic_id', clinic_id)
+                        .in('clinic_id', orgClinicIds)
                         .select().single();
                     if (error) throw error;
 
@@ -1208,9 +1213,10 @@ export class PatientsController {
                     // If both name and mobile are being set, check for exact duplicates (same name + same mobile)
                     // to prevent accidentally creating a carbon-copy patient via update.
                     if (mobile && updatedName) {
+                        const orgClinicIds = await this.getOrgClinicIds(supabase);
                         const normalizedName = String(updatedName).trim().replace(/\s+/g, ' ');
                         const { data: dupeCheck } = await supabase
-                            .from('opdesk_sakhi_clinic_patients').select('id').eq('clinic_id', clinic_id).eq('mobile', mobile).ilike('name', normalizedName).neq('id', id).limit(1);
+                            .from('opdesk_sakhi_clinic_patients').select('id').in('clinic_id', orgClinicIds).eq('mobile', mobile).ilike('name', normalizedName).neq('id', id).limit(1);
                         if (dupeCheck && dupeCheck.length > 0) {
                             throw new HttpException({ success: false, error: 'Another patient with this exact name and mobile number already exists' }, HttpStatus.CONFLICT);
                         }
@@ -1550,9 +1556,10 @@ export class PatientsController {
                     }
 
                     // Parent Validation (allow linking to a parent treatment in another branch of the SAME org)
+                    let parentTreatmentName: string | null = null;
                     if (this.utils.isUuid(body.parent_treatment_id)) {
                         const { data: parent, error: parentError } = await supabase.from('opdesk_sakhi_clinic_treatments')
-                            .select('id')
+                            .select('id, treatment_name')
                             .eq('id', body.parent_treatment_id)
                             .eq('patient_id', id)
                             .in('clinic_id', orgClinicIds)
@@ -1561,6 +1568,7 @@ export class PatientsController {
                         if (parentError || !parent) {
                             throw new HttpException({ success: false, error: 'Invalid parent_treatment_id: Treatment not found or belongs to another patient' }, HttpStatus.BAD_REQUEST);
                         }
+                        parentTreatmentName = parent.treatment_name || null;
                     }
 
                     const payload = this.utils.sanitizePayload({
@@ -1579,8 +1587,8 @@ export class PatientsController {
                     const { data, error } = await supabase.from('opdesk_sakhi_clinic_treatments').insert(payload).select().single();
                     if (error) throw error;
 
-                    // Auto-push 1-to-1 unpaid row into billing_ledger if billable & not included in package
-                    if (isBillable && !isPackageIncluded && resolvedCost !== null && resolvedCost > 0) {
+                    // Auto-push 1-to-1 row into billing_ledger (₹0 'paid' for package-included items, 'unpaid' for billable items)
+                    if (isBillable && (isPackageIncluded || (resolvedCost !== null && resolvedCost > 0))) {
                         try {
                             const { data: patientRow } = await supabase
                                 .from('opdesk_sakhi_clinic_patients')
@@ -1588,7 +1596,8 @@ export class PatientsController {
                                 .eq('id', id)
                                 .maybeSingle();
 
-                            const lineTotal = Math.round(resolvedCost * (1 + resolvedTaxPct / 100) * 100) / 100;
+                            const unitPrice = isPackageIncluded ? 0 : Number(resolvedCost);
+                            const lineTotal = isPackageIncluded ? 0 : Math.round(unitPrice * (1 + resolvedTaxPct / 100) * 100) / 100;
                             await supabase.from('billing_ledger').insert({
                                 clinic_id,
                                 treatment_id: data.id,
@@ -1598,12 +1607,15 @@ export class PatientsController {
                                 service_name: resolvedName,
                                 category: resolvedCategory,
                                 quantity: 1,
-                                unit_price: resolvedCost,
+                                unit_price: unitPrice,
                                 discount_pct: 0,
-                                tax_pct: resolvedTaxPct,
+                                tax_pct: isPackageIncluded ? 0 : resolvedTaxPct,
                                 line_total: lineTotal,
                                 paid_amount: 0,
-                                status: 'unpaid',
+                                status: isPackageIncluded ? 'paid' : 'unpaid',
+                                notes: isPackageIncluded
+                                    ? (parentTreatmentName ? `[Included in Package: ${parentTreatmentName}]` : '[Included in Package]')
+                                    : null,
                                 updated_at: new Date().toISOString(),
                             });
                         } catch (billErr: any) {
@@ -1714,7 +1726,7 @@ export class PatientsController {
                     if (linkedLedger) {
                         try {
                             if (body.status === 'CANCELLED') {
-                                if (linkedLedger.status === 'unpaid') {
+                                if (linkedLedger.status === 'unpaid' || Number(linkedLedger.line_total || 0) === 0) {
                                     await supabase
                                         .from('billing_ledger')
                                         .update({ status: 'void', updated_at: new Date().toISOString() })
@@ -1882,6 +1894,7 @@ export class PatientsController {
                     // Hash the PIN
                     const pin_hash = await bcrypt.hash(newPin, 10);
 
+                    const orgClinicIds = await this.assertPatientInOrg(supabase, id);
                     // Update patient record
                     const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients')
                         .update({
@@ -1890,7 +1903,7 @@ export class PatientsController {
                             locked_until: null
                         })
                         .eq('id', id)
-                        .eq('clinic_id', clinic_id)
+                        .in('clinic_id', orgClinicIds)
                         .select('id, name, mobile')
                         .single();
 

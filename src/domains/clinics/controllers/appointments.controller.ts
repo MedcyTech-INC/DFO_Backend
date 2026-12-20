@@ -234,7 +234,8 @@ export class AppointmentsController {
 
             if (!patient_id && !lead_id) {
                 if (body.name && body.phone) {
-                    const { data: existingPatient } = await supabase.from('opdesk_sakhi_clinic_patients').select('id, name, mobile').eq('mobile', body.phone).eq('clinic_id', clinic_id).maybeSingle();
+                    const { ids: orgIds } = await this.utils.getOrgClinicScope(supabase);
+                    const { data: existingPatient } = await supabase.from('opdesk_sakhi_clinic_patients').select('id, name, mobile').eq('mobile', body.phone).in('clinic_id', orgIds).limit(1).maybeSingle();
                     if (existingPatient?.id) {
                         patient_id = existingPatient.id;
                         if (!nameSnapshot) nameSnapshot = existingPatient.name;
@@ -664,12 +665,14 @@ export class AppointmentsController {
 
             // 1. Resolve or Create Patient
             let patient_id;
-            // Exact match on mobile and name (case insensitive)
+            // Exact match on mobile and name (case insensitive) across the organization
+            const { ids: orgIds } = await this.utils.getOrgClinicScope(supabase);
             const { data: existingPatient } = await supabase.from('opdesk_sakhi_clinic_patients')
                 .select('id')
                 .eq('mobile', phone)
                 .ilike('name', name)
-                .eq('clinic_id', clinic_id)
+                .in('clinic_id', orgIds)
+                .limit(1)
                 .maybeSingle();
             
             if (existingPatient?.id) {

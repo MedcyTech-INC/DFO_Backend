@@ -86,7 +86,7 @@ export class BillingService {
                   .select('*')
                   .eq('organization_id', organizationId)
                   .order('app_date', { ascending: false, nullsFirst: false })
-                  .limit(500)
+                  .limit(1000)
             : Promise.resolve({ data: [], error: null });
 
         const [liveRes, dumpRes] = await Promise.all([liveQuery, dumpQuery]);
@@ -121,6 +121,7 @@ export class BillingService {
                 paid_amount: Number(r.amount || 0),
                 status: BillingPaymentStatus.PAID,
                 payment_mode: (String(r.payment_mode || '').toLowerCase() as any) || '',
+                bill_date: r.app_date || r.bill_date || r.billing_date || r.invoice_date || r.visit_date || r.date || r.created_at || r.ingested_at || null,
                 notes: r.row_remark || 'Imported Sparta Billing',
             }))
             .filter((row: any) => {
