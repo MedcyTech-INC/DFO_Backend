@@ -8,6 +8,8 @@ import { BillingService } from '../services/billing.service';
 import {
     BatchUpsertBillingDto,
     BillingChatCommandDto,
+    BillingImportCommitDto,
+    BillingImportPreviewDto,
     BulkUpsertServiceCatalogDto,
     RecordBillingPaymentDto,
     UpsertServiceCatalogItemDto,
@@ -36,9 +38,30 @@ export class BillingController {
 
     @Get('ledger')
     @ApiOperation({ summary: 'Get Excel-style billing ledger rows' })
-    async getLedger(@Query('status') status?: string, @Query('search') search?: string, @Query('scope') scope?: string) {
+    async getLedger(
+        @Query('status') status?: string,
+        @Query('search') search?: string,
+        @Query('scope') scope?: string,
+        @Query('month') month?: string,
+    ) {
         const clinicId = this.requireClinicId();
-        return this.billingService.getLedger(clinicId, { status, search, scope });
+        return this.billingService.getLedger(clinicId, { status, search, scope, month });
+    }
+
+    @Post('import-preview')
+    @ApiOperation({ summary: 'Dry-run preview for Org Admin bulk billing import (zero DB writes)' })
+    async importPreview(@Body() dto: BillingImportPreviewDto) {
+        const clinicId = this.requireClinicId();
+        this.requireOrgAdmin();
+        return this.billingService.importPreview(clinicId, dto);
+    }
+
+    @Post('import-commit')
+    @ApiOperation({ summary: 'Commit Green/resolved billing rows (Org Admin only)' })
+    async importCommit(@Body() dto: BillingImportCommitDto) {
+        const clinicId = this.requireClinicId();
+        this.requireOrgAdmin();
+        return this.billingService.importCommit(clinicId, dto);
     }
 
     @Post('batch-upsert')

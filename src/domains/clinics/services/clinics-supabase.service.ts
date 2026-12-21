@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { Agent as UndiciAgent } from 'undici';
 import { TenantContext } from '../../../infrastructure/context/tenant.context';
+import { LocalSandboxDb } from './local-sandbox-db';
 
 @Injectable()
 export class ClinicsSupabaseService {
@@ -10,6 +11,7 @@ export class ClinicsSupabaseService {
     private client: SupabaseClient;
     private readonly anonKey: string;
     private readonly supabaseUrl: string;
+    private readonly localSandboxDb: LocalSandboxDb | null;
 
     constructor(private readonly configService: ConfigService) {
         const url = this.configService.get<string>('ORG_SUPABASE_URL') ?? this.configService.get<string>('app.orgSupabase.url') ?? this.configService.get<string>('SUPABASE_URL') ?? this.configService.get<string>('app.supabase.url');
@@ -30,6 +32,10 @@ export class ClinicsSupabaseService {
         // Initialize anon key for RLS queries
         this.anonKey = this.configService.get<string>('ORG_SUPABASE_ANON_KEY') ?? this.configService.get<string>('SUPABASE_ANON_KEY') ?? this.configService.get<string>('app.supabase.anonKey') ?? key;
         this.supabaseUrl = url;
+        this.localSandboxDb = process.env.LOCAL_IMPORT_SANDBOX === 'true' ? new LocalSandboxDb() : null;
+        if (this.localSandboxDb) {
+            this.logger.warn('LOCAL_IMPORT_SANDBOX=true — Patients, Appointments, and Billing tables are routed to local-sandbox-db.json');
+        }
 
         this.logger.log('Supabase admin client initialized for Clinics module');
     }
@@ -38,21 +44,21 @@ export class ClinicsSupabaseService {
         const state = TenantContext.getState();
         const token = state?.raw_token;
 
-        if (token && this.anonKey && this.anonKey !== this.client['supabaseKey']) { // Fallback if anonKey is the same as service role key
-            return createClient(this.supabaseUrl, this.anonKey, {
-                global: {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                },
-                auth: {
-                    autoRefreshToken: false,
-                    persistSession: false,
-                },
-            });
-        }
-        
-        // Fallback to service role client if no JWT token is present in context (e.g. background jobs)
-        return this.client;
+        const baseClient =
+            token && this.anonKey && this.anonKey !== this.client['supabaseKey']
+                ? createClient(this.supabaseUrl, this.anonKey, {
+                      global: {
+                          headers: {
+                              Authorization: `Bearer ${token}`,
+                          },
+                      },
+                      auth: {
+                          autoRefreshToken: false,
+                          persistSession: false,
+                      },
+                  })
+                : this.client;
+
+        return this.localSandboxDb ? this.localSandboxDb.wrapClient(baseClient) : baseClient;
     }
 }

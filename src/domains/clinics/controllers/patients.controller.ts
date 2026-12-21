@@ -6,6 +6,7 @@ import { PatientEvent } from '../../../infrastructure/events/event-payloads';
 import { isValidPhoneNumber, formatPhoneNumber } from '../../../common/validators/phone.validator';
 import { ClinicsSupabaseService } from '../services/clinics-supabase.service';
 import { ClinicsUtilsService } from '../services/clinics-utils.service';
+import { ImportLocalStoreService } from '../services/import-local-store.service';
 import { TenantContext } from '../../../infrastructure/context/tenant.context';
 import { ClinicsAuthGuard } from '../guards/clinics-auth.guard';
 import { PermissionsGuard } from '../guards/permissions.guard';
@@ -30,6 +31,7 @@ export class PatientsController {
     constructor(
         private readonly supabaseService: ClinicsSupabaseService,
         private readonly utils: ClinicsUtilsService,
+        private readonly importLocalStore: ImportLocalStoreService,
         @InjectQueue('dfo_events_queue') private readonly eventsQueue: Queue,
     ) { }
 
@@ -294,6 +296,351 @@ export class PatientsController {
                     this.logger.error('POST /api/patients', error);
                     throw new HttpException({ success: false, error: error?.message || 'Internal Server Error' }, HttpStatus.INTERNAL_SERVER_ERROR);
                 }
+            }
+
+            private requireOrgAdminForImport() {
+                if (!TenantContext.isOrgAdmin()) {
+                    throw new HttpException(
+                        { success: false, error: 'Forbidden: Org Admin access required' },
+                        HttpStatus.FORBIDDEN,
+                    );
+                }
+            }
+
+            private parseExcelOrIsoDate(val: any): string {
+                if (typeof val === 'number' && val > 20000 && val < 90000) {
+                    const utcMs = Math.round((val - 25569) * 86400 * 1000);
+                    return new Date(utcMs).toISOString().slice(0, 10);
+                }
+                const str = String(val || '').trim();
+                const iso = parseIsoDateOnly(str);
+                if (iso.valid && iso.date) return iso.date;
+                if (/^\d+(\.\d+)?$/.test(str)) {
+                    const num = Number(str);
+                    if (num > 20000 && num < 90000) {
+                        const utcMs = Math.round((num - 25569) * 86400 * 1000);
+                        return new Date(utcMs).toISOString().slice(0, 10);
+                    }
+                }
+                return new Date().toISOString().slice(0, 10);
+            }
+
+            private resolveBranchFromPatientId(
+                patientId: string,
+                branchByCode: Map<string, { clinicId: string; branchCode: string }>,
+                explicitBranchCode?: string,
+            ): { clinicId: string; branchCode: string } | null {
+                if (explicitBranchCode) {
+                    const hit = branchByCode.get(explicitBranchCode.trim().toUpperCase());
+                    if (hit) return hit;
+                }
+                const clean = String(patientId || '').trim().toUpperCase();
+                if (!clean) return null;
+                const codes = Array.from(branchByCode.keys()).sort((a, b) => b.length - a.length);
+                for (const code of codes) {
+                    if (clean.startsWith(code)) {
+                        return branchByCode.get(code)!;
+                    }
+                }
+                return null;
+            }
+
+            private async classifyPatientImportRows(
+                supabase: any,
+                orgIds: string[],
+                branchMap: Record<string, { branch_code?: string | null; name?: string | null }>,
+                rows: any[],
+                fallbackClinicId?: string,
+            ) {
+                const branchByCode = new Map<string, { clinicId: string; branchCode: string }>();
+                for (const [id, info] of Object.entries(branchMap)) {
+                    if (info?.branch_code) {
+                        branchByCode.set(String(info.branch_code).toUpperCase(), { clinicId: id, branchCode: String(info.branch_code).toUpperCase() });
+                    }
+                }
+
+                // Paginated bulk load of org patients (zero N+1)
+                const existingPatients: any[] = [];
+                let from = 0;
+                const pageSize = 1000;
+                while (true) {
+                    const { data, error } = await supabase
+                        .from('opdesk_sakhi_clinic_patients')
+                        .select('id, uhid, name, mobile, clinic_id, extra_details')
+                        .in('clinic_id', orgIds)
+                        .range(from, from + pageSize - 1);
+                    if (error || !data?.length) break;
+                    existingPatients.push(...data);
+                    if (data.length < pageSize) break;
+                    from += pageSize;
+                }
+
+                const dbByLegacyId = new Map<string, any[]>();
+                const dbByNamePhone = new Map<string, any>();
+                for (const p of existingPatients) {
+                    const extId = String(p.extra_details?.external_patient_id || p.extra_details?.sparta?.patient_id || '').trim().toUpperCase();
+                    if (extId) {
+                        const list = dbByLegacyId.get(extId) || [];
+                        list.push(p);
+                        dbByLegacyId.set(extId, list);
+                    }
+                    const key = `${normalizePatientName(p.name || '').toLowerCase()}|${String(p.mobile || '').replace(/\D/g, '').slice(-10)}`;
+                    if (p.name && p.mobile) dbByNamePhone.set(key, p);
+                }
+
+                // Count duplicate legacy IDs and (Name + Phone) inside the uploaded sheet
+                const batchIdCounts = new Map<string, number>();
+                const batchNamePhoneCounts = new Map<string, number>();
+                for (const r of rows) {
+                    const pid = String(r.patientId || r.PatientId || '').trim().toUpperCase();
+                    if (pid) batchIdCounts.set(pid, (batchIdCounts.get(pid) || 0) + 1);
+                    const nm = String(r.name ?? r.Name ?? '').replace(/\s+/g, ' ').trim();
+                    const ph = String(r.phone ?? r.Phone ?? r.mobile ?? '').replace(/\D/g, '').slice(-10);
+                    if (nm && ph) {
+                        const npKey = `${normalizePatientName(nm).toLowerCase()}|${ph}`;
+                        batchNamePhoneCounts.set(npKey, (batchNamePhoneCounts.get(npKey) || 0) + 1);
+                    }
+                }
+
+                const green: any[] = [];
+                const yellow: any[] = [];
+                const red: any[] = [];
+
+                for (let idx = 0; idx < rows.length; idx++) {
+                    const r = rows[idx];
+                    const rowIndex = r.rowIndex ?? idx + 1;
+                    const legacyId = String(r.patientId ?? r.PatientId ?? '').trim().toUpperCase();
+                    const name = String(r.name ?? r.Name ?? '').replace(/\s+/g, ' ').trim();
+                    const phoneRaw = String(r.phone ?? r.Phone ?? r.mobile ?? '').replace(/\D/g, '').slice(-10);
+                    const genderAgeRaw = String(r.genderAge ?? r['Gender/Age'] ?? '');
+                    const gender = r.gender || (genderAgeRaw.toLowerCase().includes('male') && !genderAgeRaw.toLowerCase().includes('female') ? 'Male' : genderAgeRaw.toLowerCase().includes('female') ? 'Female' : 'Other');
+                    const ageMatch = genderAgeRaw.match(/(\d{1,3})/);
+                    const age = r.age ? Number(r.age) : ageMatch ? Number(ageMatch[1]) : null;
+                    const regDate = this.parseExcelOrIsoDate(r.regAt ?? r['Reg.At']);
+                    const resolvedBranch =
+                        this.resolveBranchFromPatientId(legacyId, branchByCode, r.branchCode) ||
+                        (fallbackClinicId && branchMap[fallbackClinicId]?.branch_code
+                            ? { clinicId: fallbackClinicId, branchCode: String(branchMap[fallbackClinicId].branch_code).toUpperCase() }
+                            : null);
+
+                    if (!name) {
+                        red.push({ ...r, rowIndex, patientId: legacyId, name, phone: phoneRaw, regDate, status: 'red', reason: 'Missing patient Name' });
+                        continue;
+                    }
+                    if (!resolvedBranch) {
+                        red.push({ ...r, rowIndex, patientId: legacyId, name, phone: phoneRaw, regDate, status: 'red', reason: `Unknown branch for PatientId "${legacyId || '(blank)'}"` });
+                        continue;
+                    }
+
+                    const dbIdMatches = legacyId ? dbByLegacyId.get(legacyId) || [] : [];
+                    const batchDupCount = legacyId ? batchIdCounts.get(legacyId) || 0 : 0;
+                    const namePhoneKey = `${normalizePatientName(name).toLowerCase()}|${phoneRaw}`;
+                    const dbPersonMatch = phoneRaw ? dbByNamePhone.get(namePhoneKey) : null;
+
+                    if (!r.confirmedYellow && dbIdMatches.length > 0) {
+                        yellow.push({
+                            ...r,
+                            rowIndex,
+                            patientId: legacyId,
+                            name,
+                            phone: phoneRaw,
+                            gender,
+                            age,
+                            regDate,
+                            branchCode: resolvedBranch.branchCode,
+                            clinicId: resolvedBranch.clinicId,
+                            status: 'yellow',
+                            reason: `PatientId "${legacyId}" already exists in DB (${dbIdMatches[0].name})`,
+                        });
+                        continue;
+                    }
+                    if (!r.confirmedYellow && batchDupCount > 1) {
+                        yellow.push({
+                            ...r,
+                            rowIndex,
+                            patientId: legacyId,
+                            name,
+                            phone: phoneRaw,
+                            gender,
+                            age,
+                            regDate,
+                            branchCode: resolvedBranch.branchCode,
+                            clinicId: resolvedBranch.clinicId,
+                            status: 'yellow',
+                            reason: `Duplicate PatientId "${legacyId}" appears ${batchDupCount} times in uploaded sheet`,
+                        });
+                        continue;
+                    }
+                    if (!r.confirmedYellow && dbPersonMatch) {
+                        yellow.push({
+                            ...r,
+                            rowIndex,
+                            patientId: legacyId,
+                            name,
+                            phone: phoneRaw,
+                            gender,
+                            age,
+                            regDate,
+                            branchCode: resolvedBranch.branchCode,
+                            clinicId: resolvedBranch.clinicId,
+                            status: 'yellow',
+                            reason: `Patient "${name}" (${phoneRaw}) already exists in DB (UHID: ${dbPersonMatch.uhid})`,
+                        });
+                        continue;
+                    }
+                    const batchNamePhoneDupCount = phoneRaw ? batchNamePhoneCounts.get(namePhoneKey) || 0 : 0;
+                    if (!r.confirmedYellow && batchNamePhoneDupCount > 1) {
+                        yellow.push({
+                            ...r,
+                            rowIndex,
+                            patientId: legacyId,
+                            name,
+                            phone: phoneRaw,
+                            gender,
+                            age,
+                            regDate,
+                            branchCode: resolvedBranch.branchCode,
+                            clinicId: resolvedBranch.clinicId,
+                            status: 'yellow',
+                            reason: `Duplicate Name + Phone ("${name}" / ${phoneRaw}) appears ${batchNamePhoneDupCount} times in uploaded sheet`,
+                        });
+                        continue;
+                    }
+
+                    green.push({
+                        ...r,
+                        rowIndex,
+                        patientId: legacyId,
+                        name,
+                        phone: phoneRaw,
+                        gender,
+                        age,
+                        regDate,
+                        branchCode: resolvedBranch.branchCode,
+                        clinicId: resolvedBranch.clinicId,
+                        status: 'green',
+                        reason: r.confirmedYellow ? 'Resolved by Org Admin' : '',
+                    });
+                }
+
+                return { green, yellow, red };
+            }
+
+            @Post('import-preview')
+            async importPreview(@Body() body: any) {
+                this.requireOrgAdminForImport();
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+                const rows = Array.isArray(body?.rows) ? body.rows : [];
+                const supabase = this.supabaseService.getClient();
+                const { ids: orgIds, branchMap } = await this.utils.getOrgClinicScope(supabase);
+                const targetIds = orgIds.length > 0 ? orgIds : [clinic_id];
+                const result = await this.classifyPatientImportRows(supabase, targetIds, branchMap, rows, body?.fallbackClinicId);
+                return {
+                    success: true,
+                    data: {
+                        summary: { total: rows.length, green: result.green.length, yellow: result.yellow.length, red: result.red.length },
+                        green: result.green,
+                        yellow: result.yellow,
+                        red: result.red,
+                    },
+                };
+            }
+
+            @Post('import-commit')
+            async importCommit(@Body() body: any) {
+                this.requireOrgAdminForImport();
+                const clinic_id = TenantContext.getClinicId();
+                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
+                const rows = Array.isArray(body?.rows) ? body.rows : [];
+                const supabase = this.supabaseService.getClient();
+                const { ids: orgIds, branchMap, organizationId } = await this.utils.getOrgClinicScope(supabase);
+                const targetIds = orgIds.length > 0 ? orgIds : [clinic_id];
+                const classified = await this.classifyPatientImportRows(supabase, targetIds, branchMap, rows, body?.fallbackClinicId);
+
+                // Sort chronologically by Reg.At ASC before assigning <BRANCH>-YYYYMMDD-001 UHIDs
+                const toInsert = [...classified.green].sort((a, b) => String(a.regDate).localeCompare(String(b.regDate)));
+                if (!toInsert.length) {
+                    return { success: true, data: { inserted: 0, unresolved: [...classified.yellow, ...classified.red] } };
+                }
+
+                const uhids =
+                    process.env.LOCAL_IMPORT_SANDBOX === 'true'
+                        ? await this.importLocalStore.allocatePatientUhids(
+                              toInsert.map((r) => ({ branchCode: r.branchCode, regDate: r.regDate })),
+                          )
+                        : await Promise.all(
+                              toInsert.map(async (r) => {
+                                  const { data: uhid, error: rpcErr } = await supabase.rpc('next_branch_patient_uhid', {
+                                      p_clinic_id: r.clinicId,
+                                      p_reg_date: r.regDate,
+                                  });
+                                  if (rpcErr || !uhid) {
+                                      const fallback = await this.importLocalStore.allocatePatientUhids([
+                                          { branchCode: r.branchCode, regDate: r.regDate },
+                                      ]);
+                                      return fallback[0];
+                                  }
+                                  return uhid as string;
+                              }),
+                          );
+
+                const actor = TenantContext.getUserId() || 'org_admin';
+                const yellowLogs: any[] = [];
+                let inserted = 0;
+
+                for (let i = 0; i < toInsert.length; i += 250) {
+                    const slice = toInsert.slice(i, i + 250);
+                    const payloads = slice.map((r, j) => ({
+                        clinic_id: r.clinicId,
+                        uhid: uhids[i + j],
+                        name: r.name,
+                        mobile: r.phone || '',
+                        gender: r.gender || 'Other',
+                        age: r.age || null,
+                        status: r.statusText || 'Active',
+                        extra_details: {
+                            external_patient_id: r.patientId || null,
+                            reg_date: r.regDate || null,
+                            area: r.area || r.Area || null,
+                            referred_type: r.referredType || r['Referred Type'] || null,
+                            referred_details: r.referredDetails || r['Referred Details'] || null,
+                        },
+                    }));
+                    const { data: saved, error: insErr } = await supabase
+                        .from('opdesk_sakhi_clinic_patients')
+                        .insert(payloads)
+                        .select('id');
+                    if (insErr) {
+                        this.logger.error(`Patient importCommit chunk failed: ${insErr.message}`);
+                        continue;
+                    }
+                    inserted += (saved || []).length;
+                    slice.forEach((r, j) => {
+                        if (r.confirmedYellow && saved?.[j]?.id) {
+                            yellowLogs.push({
+                                import_type: 'patient',
+                                clinic_id: r.clinicId,
+                                organization_id: organizationId || undefined,
+                                original_row: r.rawRow || { patientId: r.patientId, name: r.name, phone: r.phone, regDate: r.regDate },
+                                flag_reason: r.previousReason || 'Yellow patient row resolved',
+                                resolution_action: 'confirmed_create_patient',
+                                resolved_patient_id: saved[j].id,
+                                resolved_by: actor,
+                            });
+                        }
+                    });
+                }
+
+                await this.importLocalStore.appendYellowAuditLogs(yellowLogs);
+
+                return {
+                    success: true,
+                    data: {
+                        inserted,
+                        unresolved: [...classified.yellow, ...classified.red],
+                    },
+                };
             }
 
             @Post('bulk')

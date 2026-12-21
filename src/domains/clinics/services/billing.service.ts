@@ -1,10 +1,15 @@
 import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { ClinicsSupabaseService } from './clinics-supabase.service';
 import { ClinicsUtilsService } from './clinics-utils.service';
+import { ImportLocalStoreService } from './import-local-store.service';
 import { TenantContext } from '../../../infrastructure/context/tenant.context';
 import {
     BatchUpsertBillingDto,
     BillingChatCommandDto,
+    BillingImportCommitDto,
+    BillingImportPreviewDto,
+    BillingImportRowDto,
     BillingLedgerRowDto,
     BillingPaymentMode,
     BillingPaymentStatus,
@@ -42,7 +47,8 @@ export class BillingService {
     constructor(
         private readonly supabaseService: ClinicsSupabaseService,
         private readonly utils: ClinicsUtilsService,
-    ) {}
+        private readonly importLocalStore: ImportLocalStoreService,
+    ) { }
 
     private computeLineTotal(row: BillingLedgerRowDto): number {
         const qty = Number(row.quantity || 0);
@@ -53,41 +59,58 @@ export class BillingService {
         return Math.round(discounted * (1 + tax / 100) * 100) / 100;
     }
 
-    async getLedger(clinicId: string, filters: { status?: string; search?: string; scope?: string }) {
+    private getMonthBounds(month?: string): { startDate: string; nextMonthStartDate: string } | null {
+        if (!month || month === 'all') return null;
+        const m = month.trim().match(/^(\d{4})-(\d{2})$/);
+        if (!m) return null;
+        const year = Number(m[1]);
+        const mon = Number(m[2]);
+        if (mon < 1 || mon > 12) return null;
+        const startDate = `${m[1]}-${m[2]}-01`;
+        const nextYear = mon === 12 ? year + 1 : year;
+        const nextMon = mon === 12 ? 1 : mon + 1;
+        const nextMonthStartDate = `${nextYear}-${String(nextMon).padStart(2, '0')}-01`;
+        return { startDate, nextMonthStartDate };
+    }
+
+    private parseBillDateFromNotes(notes?: string | null): string | null {
+        if (!notes) return null;
+        const match = String(notes).match(/\[BILL_DATE:(\d{4}-\d{2}-\d{2})\]/);
+        return match ? match[1] : null;
+    }
+
+    async getLedger(clinicId: string, filters: { status?: string; search?: string; scope?: string; month?: string }) {
         const client = this.supabaseService.getClient();
         const { ids: orgIds, branchMap, organizationId } = await this.utils.getOrgClinicScope(client);
         const targetIds =
             filters.scope === 'org' && TenantContext.isOrgAdmin() && orgIds.length > 0
                 ? orgIds
                 : [clinicId];
+        const monthBounds = this.getMonthBounds(filters.month);
+        const safeSearch = filters.search ? filters.search.trim().replace(/[,\.()"]/g, '') : '';
 
         let liveQuery = client
             .from('billing_ledger')
             .select('*')
             .in('clinic_id', targetIds)
+            .order('bill_date', { ascending: false })
             .order('created_at', { ascending: false })
-            .limit(1000);
+            .limit(2000);
+
+        if (monthBounds && process.env.LOCAL_IMPORT_SANDBOX !== 'true') {
+            liveQuery = liveQuery.gte('bill_date', monthBounds.startDate).lt('bill_date', monthBounds.nextMonthStartDate);
+        }
 
         if (filters.status && filters.status !== 'all') {
             liveQuery = liveQuery.eq('status', filters.status);
         }
-        if (filters.search) {
-            const safeSearch = filters.search.trim().replace(/[,\.()"]/g, '');
-            if (safeSearch) {
-                liveQuery = liveQuery.or(
-                    `patient_name.ilike.%${safeSearch}%,service_name.ilike.%${safeSearch}%,invoice_number.ilike.%${safeSearch}%`,
-                );
-            }
+        if (safeSearch) {
+            liveQuery = liveQuery.or(
+                `patient_name.ilike.%${safeSearch}%,service_name.ilike.%${safeSearch}%,invoice_number.ilike.%${safeSearch}%`,
+            );
         }
 
-        const dumpQuery = organizationId
-            ? client
-                  .from('opdesk_billing_dump')
-                  .select('*')
-                  .eq('organization_id', organizationId)
-                  .order('app_date', { ascending: false, nullsFirst: false })
-                  .limit(1000)
-            : Promise.resolve({ data: [], error: null });
+        const dumpQuery: any = Promise.resolve({ data: [], error: null });
 
         const [liveRes, dumpRes] = await Promise.all([liveQuery, dumpQuery]);
         if (liveRes.error) {
@@ -97,12 +120,27 @@ export class BillingService {
             this.logger.warn(`opdesk_billing_dump query failed: ${dumpRes.error.message}`);
         }
 
-        const liveRows = (liveRes.data || []).map((r: any) => ({
-            ...r,
-            bill_date: r.created_at || r.updated_at || null,
-            branch_code: branchMap[r.clinic_id]?.branch_code || null,
-            branch_name: branchMap[r.clinic_id]?.name || null,
-        }));
+        const liveRows = (liveRes.data || [])
+            .map((r: any) => {
+                const resolvedBillDate =
+                    r.bill_date ||
+                    this.importLocalStore.getBillDate(r.id) ||
+                    this.parseBillDateFromNotes(r.notes) ||
+                    (r.created_at ? String(r.created_at).slice(0, 10) : null) ||
+                    (r.updated_at ? String(r.updated_at).slice(0, 10) : null);
+                return {
+                    ...r,
+                    bill_date: resolvedBillDate,
+                    branch_code: branchMap[r.clinic_id]?.branch_code || null,
+                    branch_name: branchMap[r.clinic_id]?.name || null,
+                };
+            })
+            .filter((r: any) => {
+                if (!monthBounds) return true;
+                if (!r.bill_date) return false;
+                const d = String(r.bill_date).slice(0, 10);
+                return d >= monthBounds.startDate && d < monthBounds.nextMonthStartDate;
+            });
 
         const qLower = filters.search?.trim().toLowerCase() || '';
         const dumpRows = (dumpRes.data || [])
@@ -121,11 +159,20 @@ export class BillingService {
                 paid_amount: Number(r.amount || 0),
                 status: BillingPaymentStatus.PAID,
                 payment_mode: (String(r.payment_mode || '').toLowerCase() as any) || '',
-                bill_date: r.app_date || r.bill_date || r.billing_date || r.invoice_date || r.visit_date || r.date || r.created_at || r.ingested_at || null,
+                bill_date: r.app_date
+                    ? String(r.app_date).slice(0, 10)
+                    : monthBounds
+                        ? null
+                        : r.bill_date || r.billing_date || r.invoice_date || r.visit_date || r.date || r.created_at || null,
                 notes: r.row_remark || 'Imported Sparta Billing',
             }))
             .filter((row: any) => {
                 if (filters.status && filters.status !== 'all' && row.status !== filters.status) return false;
+                if (monthBounds) {
+                    if (!row.bill_date) return false;
+                    const d = String(row.bill_date).slice(0, 10);
+                    if (d < monthBounds.startDate || d >= monthBounds.nextMonthStartDate) return false;
+                }
                 if (
                     qLower &&
                     !row.patient_name.toLowerCase().includes(qLower) &&
@@ -137,7 +184,25 @@ export class BillingService {
                 return true;
             });
 
-        return { success: true, data: [...liveRows, ...dumpRows] };
+        const combined = [...liveRows, ...dumpRows].sort((a: any, b: any) => {
+            const da = String(a.bill_date || '');
+            const db = String(b.bill_date || '');
+            return db.localeCompare(da);
+        });
+
+        const summary = combined.reduce(
+            (acc: { grand: number; paid: number; due: number; count: number }, r: any) => {
+                const total = Number(r.line_total || 0);
+                acc.grand += total;
+                acc.count += 1;
+                if (r.status === BillingPaymentStatus.PAID) acc.paid += total;
+                else if (r.status !== BillingPaymentStatus.VOID) acc.due += Math.max(0, total - Number(r.paid_amount || 0));
+                return acc;
+            },
+            { grand: 0, paid: 0, due: 0, count: 0 },
+        );
+
+        return { success: true, data: combined, summary };
     }
 
     async batchUpsert(clinicId: string, dto: BatchUpsertBillingDto) {
@@ -184,6 +249,7 @@ export class BillingService {
                 tax_pct: row.tax_pct ?? 0,
                 line_total: lineTotal,
                 paid_amount: paidAmount,
+                bill_date: row.bill_date ? String(row.bill_date).slice(0, 10) : new Date().toISOString().slice(0, 10),
                 status: row.status || (paidAmount >= lineTotal && lineTotal > 0 ? BillingPaymentStatus.PAID : BillingPaymentStatus.UNPAID),
                 payment_mode: row.payment_mode || null,
                 notes: row.notes || null,
@@ -199,6 +265,16 @@ export class BillingService {
         if (error) {
             this.logger.error(`batchUpsert failed: ${error.message}`);
             return { success: false, error: error.message };
+        }
+
+        const billDateEntries = (data || [])
+            .map((saved: any, idx: number) => {
+                const bd = dto.rows[idx]?.bill_date;
+                return bd && saved?.id ? { ledgerId: saved.id, billDate: String(bd).slice(0, 10) } : null;
+            })
+            .filter(Boolean) as Array<{ ledgerId: string; billDate: string }>;
+        if (billDateEntries.length > 0) {
+            await this.importLocalStore.setBillDates(billDateEntries);
         }
 
         return { success: true, data: data || [] };
@@ -477,5 +553,485 @@ export class BillingService {
         });
 
         return { success: true, mutations };
+    }
+
+    private normalizePersonName(name?: string | null): string {
+        return String(name || '')
+            .toUpperCase()
+            .replace(/[^A-Z0-9\s]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    private isMinorNameVariation(a: string, b: string): boolean {
+        const na = this.normalizePersonName(a);
+        const nb = this.normalizePersonName(b);
+        if (!na || !nb) return false;
+        if (na === nb) return true;
+        const ta = na.split(' ').filter(Boolean);
+        const tb = nb.split(' ').filter(Boolean);
+        const [shorter, longer] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+        let matched = 0;
+        for (const tok of shorter) {
+            if (longer.some((lt) => lt === tok || (tok.length === 1 && lt.startsWith(tok)) || (lt.length === 1 && tok.startsWith(lt)))) {
+                matched += 1;
+            }
+        }
+        return matched >= shorter.length && matched >= 1;
+    }
+
+    private async loadExistingBillingHashes(client: any, clinicIds: string[]): Promise<Set<string>> {
+        const set = new Set<string>();
+        if (process.env.LOCAL_IMPORT_SANDBOX === 'true') return set;
+        const { data } = await client
+            .from('billing_ledger')
+            .select('import_hash')
+            .in('clinic_id', clinicIds)
+            .not('import_hash', 'is', null);
+        for (const r of data || []) {
+            if (r.import_hash) set.add(r.import_hash);
+        }
+        return set;
+    }
+
+    private computeBillingImportHash(clinicId: string, patientId: string, billDate: string, category: string, mode: string, amount: number): string {
+        const raw = `${clinicId}|${patientId}|${billDate}|${category.toUpperCase()}|${mode.toLowerCase()}|${amount.toFixed(2)}`;
+        return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24);
+    }
+
+    private async loadAllOrgPatients(client: any, orgIds: string[]) {
+        const patients: any[] = [];
+        const pageSize = 1000;
+        let from = 0;
+        while (true) {
+            const { data, error } = await client
+                .from('opdesk_sakhi_clinic_patients')
+                .select('id, uhid, name, mobile, clinic_id, created_at, extra_details')
+                .in('clinic_id', orgIds)
+                .range(from, from + pageSize - 1);
+            if (error) {
+                this.logger.warn(`loadAllOrgPatients error: ${error.message}`);
+                break;
+            }
+            if (!data || data.length === 0) break;
+            patients.push(...data);
+            if (data.length < pageSize) break;
+            from += pageSize;
+        }
+
+        const byId = new Map<string, any>();
+        const byLegacyId = new Map<string, any[]>();
+        const byName = new Map<string, any[]>();
+
+        for (const p of patients) {
+            byId.set(p.id, p);
+            const extId = p.extra_details?.external_patient_id || p.extra_details?.sparta?.patient_id || '';
+            const legacyKeys = [p.uhid, extId].map((k) => String(k || '').trim().toUpperCase()).filter(Boolean);
+            for (const lk of new Set(legacyKeys)) {
+                const list = byLegacyId.get(lk) || [];
+                list.push(p);
+                byLegacyId.set(lk, list);
+            }
+            const norm = this.normalizePersonName(p.name);
+            if (norm) {
+                const list = byName.get(norm) || [];
+                list.push(p);
+                byName.set(norm, list);
+            }
+        }
+        return { byId, byLegacyId, byName };
+    }
+
+    private classifyBillingRows(
+        rows: BillingImportRowDto[],
+        indexes: { byId: Map<string, any>; byLegacyId: Map<string, any[]>; byName: Map<string, any[]> },
+        branchMode: 'patient_home_branch' | 'target_branch',
+        defaultClinicId: string,
+        branchMap: Record<string, any>,
+        existingDbHashes: Set<string> = new Set(),
+    ) {
+        const clinicByCode = new Map<string, string>();
+        for (const [id, info] of Object.entries(branchMap)) {
+            if (info?.branch_code) clinicByCode.set(String(info.branch_code).toUpperCase(), id);
+        }
+
+        const green: any[] = [];
+        const yellow: any[] = [];
+        const red: any[] = [];
+
+        for (const row of rows) {
+            const legacyId = String(row.patientId || '').trim().toUpperCase();
+            const normName = this.normalizePersonName(row.name);
+            const billDate = row.appDate ? String(row.appDate).slice(0, 10) : '';
+            const validItems = (row.items || []).filter((it) => Number(it.amount || 0) > 0);
+
+            if (!billDate || !/^\d{4}-\d{2}-\d{2}$/.test(billDate)) {
+                red.push({ ...row, status: 'red', reason: 'Missing or invalid App. Date', candidates: [] });
+                continue;
+            }
+            if (!validItems.length) {
+                red.push({ ...row, status: 'red', reason: 'No positive payment amounts found on row', candidates: [] });
+                continue;
+            }
+            if (!legacyId && !normName && !row.selectedPatientId) {
+                red.push({ ...row, status: 'red', reason: 'Missing both Patient Id and Name', candidates: [] });
+                continue;
+            }
+
+            let matchedPatient: any = null;
+            let status: 'green' | 'yellow' | 'red' = 'red';
+            let reason = '';
+            let candidates: any[] = [];
+
+            if (row.selectedPatientId && indexes.byId.has(row.selectedPatientId)) {
+                matchedPatient = indexes.byId.get(row.selectedPatientId);
+                status = 'green';
+                reason = 'Resolved by Org Admin';
+            } else if (legacyId) {
+                const idMatches = indexes.byLegacyId.get(legacyId) || [];
+                if (idMatches.length === 0) {
+                    const nameMatches = normName ? indexes.byName.get(normName) || [] : [];
+                    if (nameMatches.length === 1 && row.confirmedYellow) {
+                        matchedPatient = nameMatches[0];
+                        status = 'green';
+                        reason = 'Confirmed Name match (legacy ID differed)';
+                    } else if (nameMatches.length >= 1) {
+                        status = 'yellow';
+                        reason = `Patient Id "${legacyId}" not found, but Name matched ${nameMatches.length} existing patient(s)`;
+                        candidates = nameMatches.slice(0, 10).map((c) => ({ id: c.id, uhid: c.uhid, name: c.name, mobile: c.mobile, clinic_id: c.clinic_id }));
+                    } else {
+                        status = 'red';
+                        reason = `Patient not found in Patient Master ("${legacyId}" / "${row.name || ''}") — add patient first`;
+                    }
+                } else if (idMatches.length === 1) {
+                    const p = idMatches[0];
+                    if (!normName) {
+                        if (row.confirmedYellow) {
+                            matchedPatient = p;
+                            status = 'green';
+                            reason = 'Confirmed Patient Id-only match';
+                        } else {
+                            status = 'yellow';
+                            reason = `Name blank in sheet — matched by ID to "${p.name}". Confirm?`;
+                            candidates = [{ id: p.id, uhid: p.uhid, name: p.name, mobile: p.mobile, clinic_id: p.clinic_id }];
+                        }
+                    } else if (this.normalizePersonName(p.name) === normName) {
+                        matchedPatient = p;
+                        status = 'green';
+                    } else if (this.isMinorNameVariation(p.name, row.name || '')) {
+                        matchedPatient = p;
+                        status = 'green';
+                        reason = `Matched by ID (minor name variation: "${p.name}")`;
+                    } else if (row.confirmedYellow) {
+                        matchedPatient = p;
+                        status = 'green';
+                        reason = 'Confirmed ID match despite name difference';
+                    } else {
+                        status = 'yellow';
+                        reason = `Patient Id "${legacyId}" belongs to "${p.name}" (sheet has "${row.name}")`;
+                        candidates = [{ id: p.id, uhid: p.uhid, name: p.name, mobile: p.mobile, clinic_id: p.clinic_id }];
+                    }
+                } else {
+                    const exact = normName ? idMatches.filter((p) => this.normalizePersonName(p.name) === normName) : [];
+                    if (exact.length === 1) {
+                        matchedPatient = exact[0];
+                        status = 'green';
+                    } else {
+                        status = 'yellow';
+                        reason = `Multiple patients (${idMatches.length}) share Patient Id "${legacyId}" — pick exact patient`;
+                        candidates = idMatches.slice(0, 10).map((c) => ({ id: c.id, uhid: c.uhid, name: c.name, mobile: c.mobile, clinic_id: c.clinic_id }));
+                    }
+                }
+            } else {
+                const nameMatches = indexes.byName.get(normName) || [];
+                if (nameMatches.length === 1) {
+                    matchedPatient = nameMatches[0];
+                    status = 'green';
+                    reason = 'Matched by unique Name (no Patient Id in sheet)';
+                } else if (nameMatches.length > 1) {
+                    status = 'yellow';
+                    reason = `Multiple patients (${nameMatches.length}) named "${row.name}" — pick exact patient`;
+                    candidates = nameMatches.slice(0, 10).map((c) => ({ id: c.id, uhid: c.uhid, name: c.name, mobile: c.mobile, clinic_id: c.clinic_id }));
+                } else {
+                    status = 'red';
+                    reason = `Patient "${row.name}" not found in Patient Master — add patient first`;
+                }
+            }
+
+            // Check Bill Date vs Patient Registration Date (extra_details.reg_date or created_at)
+            if (status === 'green' && matchedPatient && !row.confirmedYellow && !row.selectedPatientId) {
+                const regDateRaw = matchedPatient.extra_details?.reg_date || matchedPatient.created_at;
+                const regDate = regDateRaw ? String(regDateRaw).slice(0, 10) : null;
+                if (regDate && billDate < regDate) {
+                    status = 'yellow';
+                    reason = `Bill Date (${billDate}) is earlier than Patient Reg. Date (${regDate}) — verify match`;
+                    candidates = [{ id: matchedPatient.id, uhid: matchedPatient.uhid, name: matchedPatient.name, mobile: matchedPatient.mobile, clinic_id: matchedPatient.clinic_id }];
+                }
+            }
+
+            // Determine billing clinic_id
+            const explicitBranchId = row.branchCode ? clinicByCode.get(String(row.branchCode).toUpperCase()) : undefined;
+            const resolvedClinicId =
+                explicitBranchId ||
+                (branchMode === 'target_branch' ? defaultClinicId : matchedPatient?.clinic_id || defaultClinicId);
+
+            // Duplicate import_hash check
+            if (status === 'green' && matchedPatient) {
+                const allAlreadyImported = validItems.every((it) => {
+                    const h = this.computeBillingImportHash(resolvedClinicId, matchedPatient.id, billDate, it.category, it.payment_mode, Number(it.amount));
+                    return existingDbHashes.has(h) || (process.env.LOCAL_IMPORT_SANDBOX === 'true' && this.importLocalStore.hasImportHash(h));
+                });
+                if (allAlreadyImported) {
+                    status = 'red';
+                    reason = 'Already imported (duplicate bill for patient, date, category & mode)';
+                }
+            }
+
+            const enriched = {
+                ...row,
+                status,
+                reason,
+                candidates,
+                matchedPatient: matchedPatient
+                    ? {
+                        id: matchedPatient.id,
+                        uhid: matchedPatient.uhid,
+                        name: matchedPatient.name,
+                        clinic_id: matchedPatient.clinic_id,
+                        branch_code: branchMap[matchedPatient.clinic_id]?.branch_code || null,
+                    }
+                    : null,
+                resolvedClinicId,
+                resolvedBranchCode: branchMap[resolvedClinicId]?.branch_code || 'CLINIC',
+            };
+
+            if (status === 'green') green.push(enriched);
+            else if (status === 'yellow') yellow.push(enriched);
+            else red.push(enriched);
+        }
+
+        return { green, yellow, red };
+    }
+
+    async importPreview(clinicId: string, dto: BillingImportPreviewDto) {
+        const client = this.supabaseService.getClient();
+        const { ids: orgIds, branchMap } = await this.utils.getOrgClinicScope(client);
+        const targetIds = orgIds.length > 0 ? orgIds : [clinicId];
+        const indexes = await this.loadAllOrgPatients(client, targetIds);
+        const branchMode = dto.branchMode || 'patient_home_branch';
+        const defaultClinicId = dto.targetClinicId || clinicId;
+        const existingDbHashes = await this.loadExistingBillingHashes(client, targetIds);
+        const result = this.classifyBillingRows(dto.rows || [], indexes, branchMode, defaultClinicId, branchMap, existingDbHashes);
+
+        return {
+            success: true,
+            data: {
+                summary: {
+                    total: (dto.rows || []).length,
+                    green: result.green.length,
+                    yellow: result.yellow.length,
+                    red: result.red.length,
+                },
+                green: result.green,
+                yellow: result.yellow,
+                red: result.red,
+            },
+        };
+    }
+
+    async importCommit(clinicId: string, dto: BillingImportCommitDto) {
+        const client = this.supabaseService.getClient();
+        const { ids: orgIds, branchMap, organizationId } = await this.utils.getOrgClinicScope(client);
+        const targetIds = orgIds.length > 0 ? orgIds : [clinicId];
+        const indexes = await this.loadAllOrgPatients(client, targetIds);
+        const branchMode = dto.branchMode || 'patient_home_branch';
+        const defaultClinicId = dto.targetClinicId || clinicId;
+        const existingDbHashes = await this.loadExistingBillingHashes(client, targetIds);
+
+        const classified = this.classifyBillingRows(dto.rows || [], indexes, branchMode, defaultClinicId, branchMap, existingDbHashes);
+        const toCommit = classified.green;
+        if (!toCommit.length) {
+            return {
+                success: true,
+                data: { insertedBills: 0, createdOps: 0, skippedDuplicates: 0, unresolved: [...classified.yellow, ...classified.red] },
+            };
+        }
+
+        // 1. Bulk-check & insert 1 Completed OP per (patient_id, bill_date)
+        const opKeys = new Map<string, { patient_id: string; clinic_id: string; appointment_date: string; patient_name: string }>();
+        for (const r of toCommit) {
+            const billDate = String(r.appDate).slice(0, 10);
+            const k = `${r.matchedPatient.id}|${billDate}`;
+            if (!opKeys.has(k)) {
+                opKeys.set(k, {
+                    patient_id: r.matchedPatient.id,
+                    clinic_id: r.resolvedClinicId,
+                    appointment_date: billDate,
+                    patient_name: r.matchedPatient.name,
+                });
+            }
+        }
+        const uniquePatientIds = Array.from(new Set(Array.from(opKeys.values()).map((v) => v.patient_id)));
+        const existingOpSet = new Set<string>();
+        for (let i = 0; i < uniquePatientIds.length; i += 200) {
+            const slice = uniquePatientIds.slice(i, i + 200);
+            const { data: existingOps } = await client
+                .from('opdesk_sakhi_clinic_appointments')
+                .select('patient_id, appointment_date')
+                .in('patient_id', slice);
+            for (const op of existingOps || []) {
+                existingOpSet.add(`${op.patient_id}|${String(op.appointment_date).slice(0, 10)}`);
+            }
+        }
+        const opsToInsert = Array.from(opKeys.entries())
+            .filter(([k]) => !existingOpSet.has(k))
+            .map(([, v]) => ({
+                clinic_id: v.clinic_id,
+                patient_id: v.patient_id,
+                patient_name_snapshot: v.patient_name,
+                appointment_date: v.appointment_date,
+                start_time: '09:00',
+                end_time: '09:15',
+                type: 'OP Consultation',
+                status: 'Completed',
+                visit_reason: 'OP Visit',
+                created_at: `${v.appointment_date}T09:00:00.000Z`,
+            }));
+        let createdOps = 0;
+        for (let i = 0; i < opsToInsert.length; i += 250) {
+            const chunk = opsToInsert.slice(i, i + 250);
+            const { error: opErr } = await client.from('opdesk_sakhi_clinic_appointments').insert(chunk);
+            if (!opErr) createdOps += chunk.length;
+            else this.logger.warn(`OP bulk insert partial error: ${opErr.message}`);
+        }
+
+        // 2. Flatten line items & batch-allocate date-scoped INV-<BRANCH>-YYYYMMDD-XXXX
+        const flatPending: Array<{
+            payload: any;
+            billDate: string;
+            hash: string;
+            wasYellowResolved: boolean;
+            sourceRow: any;
+        }> = [];
+        const invoiceRequests: Array<{ clinicId: string; branchCode: string; billDate: string }> = [];
+        let skippedDuplicates = 0;
+
+        for (const r of toCommit) {
+            const billDate = String(r.appDate).slice(0, 10);
+            const validItems = (r.items || []).filter((it: any) => Number(it.amount || 0) > 0);
+            for (const it of validItems) {
+                const amt = Number(it.amount);
+                const hash = this.computeBillingImportHash(r.resolvedClinicId, r.matchedPatient.id, billDate, it.category, it.payment_mode, amt);
+                if (this.importLocalStore.hasImportHash(hash)) {
+                    skippedDuplicates += 1;
+                    continue;
+                }
+                const modeNorm = String(it.payment_mode || '').toLowerCase() === 'bank' ? 'bank_transfer' : String(it.payment_mode || '').toLowerCase();
+                const remarksText = [r.companyName, r.remarks].filter(Boolean).join(' | ');
+                invoiceRequests.push({ clinicId: r.resolvedClinicId, branchCode: r.resolvedBranchCode, billDate });
+                flatPending.push({
+                    billDate,
+                    hash,
+                    wasYellowResolved: Boolean(r.selectedPatientId || r.confirmedYellow),
+                    sourceRow: r,
+                    payload: {
+                        clinic_id: r.resolvedClinicId,
+                        patient_id: r.matchedPatient.id,
+                        patient_name: r.matchedPatient.name,
+                        service_name: remarksText ? `${it.category} - ${remarksText}` : it.category,
+                        category: it.category,
+                        quantity: 1,
+                        unit_price: amt,
+                        discount_pct: 0,
+                        tax_pct: 0,
+                        line_total: amt,
+                        paid_amount: amt,
+                        bill_date: billDate,
+                        import_hash: hash,
+                        status: BillingPaymentStatus.PAID,
+                        payment_mode: modeNorm || 'cash',
+                        notes: `[BILL_DATE:${billDate}]${remarksText ? ` ${remarksText}` : ''}`,
+                        updated_at: new Date().toISOString(),
+                    },
+                });
+            }
+        }
+
+        const invoices =
+            process.env.LOCAL_IMPORT_SANDBOX === 'true'
+                ? await this.importLocalStore.allocateDailyInvoices(invoiceRequests)
+                : await Promise.all(
+                    invoiceRequests.map(async (req) => {
+                        const { data: inv, error: rpcErr } = await client.rpc('next_daily_invoice_seq', {
+                            p_clinic_id: req.clinicId,
+                            p_bill_date: req.billDate,
+                        });
+                        if (rpcErr || !inv) {
+                            const fallback = await this.importLocalStore.allocateDailyInvoices([req]);
+                            return fallback[0];
+                        }
+                        return inv as string;
+                    }),
+                );
+        flatPending.forEach((item, idx) => {
+            item.payload.invoice_number = invoices[idx];
+        });
+
+        let insertedBills = 0;
+        const billDateEntries: Array<{ ledgerId: string; billDate: string }> = [];
+        const hashEntries: Array<{ hash: string; ledgerId: string }> = [];
+        const yellowLogs: any[] = [];
+        const actor = TenantContext.getUserId() || 'org_admin';
+
+        for (let i = 0; i < flatPending.length; i += 250) {
+            const slice = flatPending.slice(i, i + 250);
+            const { data: savedRows, error: insErr } = await client
+                .from('billing_ledger')
+                .insert(slice.map((s) => s.payload))
+                .select('id');
+            if (insErr) {
+                this.logger.error(`billing_ledger bulk insert failed: ${insErr.message}`);
+                continue;
+            }
+            for (let j = 0; j < (savedRows || []).length; j++) {
+                const savedId = savedRows[j].id;
+                const meta = slice[j];
+                insertedBills += 1;
+                billDateEntries.push({ ledgerId: savedId, billDate: meta.billDate });
+                hashEntries.push({ hash: meta.hash, ledgerId: savedId });
+                if (meta.wasYellowResolved) {
+                    yellowLogs.push({
+                        import_type: 'billing',
+                        clinic_id: meta.payload.clinic_id,
+                        organization_id: organizationId || undefined,
+                        original_row: meta.sourceRow.rawRow || { patientId: meta.sourceRow.patientId, name: meta.sourceRow.name, appDate: meta.billDate },
+                        flag_reason: meta.sourceRow.reason || 'Yellow row resolved',
+                        resolution_action: meta.sourceRow.selectedPatientId ? 'picked_existing_patient' : 'confirmed_match',
+                        resolved_patient_id: meta.payload.patient_id,
+                        resolved_by: actor,
+                    });
+                }
+            }
+        }
+
+        if (process.env.LOCAL_IMPORT_SANDBOX === 'true') {
+            await Promise.all([
+                this.importLocalStore.setBillDates(billDateEntries),
+                this.importLocalStore.recordImportHashes(hashEntries),
+                this.importLocalStore.appendYellowAuditLogs(yellowLogs),
+            ]);
+        } else if (yellowLogs.length > 0) {
+            this.logger.log(`Billing import resolved ${yellowLogs.length} Yellow row(s) silently`);
+        }
+
+        return {
+            success: true,
+            data: {
+                insertedBills,
+                createdOps,
+                skippedDuplicates,
+                unresolved: [...classified.yellow, ...classified.red],
+            },
+        };
     }
 }

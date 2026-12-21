@@ -16,6 +16,7 @@ import { AnalyticsService } from './services/analytics.service';
 import { ClinicsIvfService } from './services/clinics-ivf.service';
 import { FollowUpsService } from './services/follow-ups.service';
 import { BillingService } from './services/billing.service';
+import { ImportLocalStoreService } from './services/import-local-store.service';
 import { SlotEngineService } from './services/slot-engine.service';
 import { QmsGateway } from './gateways/qms.gateway';
 
@@ -83,6 +84,7 @@ import { BullModule } from '@nestjs/bullmq';
         ClinicsIvfService,
         FollowUpsService,
         BillingService,
+        ImportLocalStoreService,
     ],
     controllers: [
         AppointmentsController,
@@ -122,6 +124,7 @@ import { BullModule } from '@nestjs/bullmq';
         ClinicsIvfService,
         FollowUpsService,
         BillingService,
+        ImportLocalStoreService,
     ],
 })
 export class ClinicsModule {}

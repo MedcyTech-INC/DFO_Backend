@@ -27,6 +27,10 @@ export class BillingLedgerRowDto {
 
     @IsOptional()
     @IsString()
+    bill_date?: string;
+
+    @IsOptional()
+    @IsString()
     patient_id?: string;
 
     @IsString()
@@ -157,4 +161,120 @@ export class BulkUpsertServiceCatalogDto {
     @ValidateNested({ each: true })
     @Type(() => UpsertServiceCatalogItemDto)
     items: UpsertServiceCatalogItemDto[];
+}
+
+export class BillingImportLineItemDto {
+    @IsString()
+    category: string;
+
+    @IsString()
+    payment_mode: string;
+
+    @IsNumber()
+    @Min(0)
+    amount: number;
+}
+
+export class BillingImportRowDto {
+    @IsNumber()
+    rowIndex: number;
+
+    @IsOptional()
+    @IsString()
+    patientId?: string;
+
+    @IsOptional()
+    @IsString()
+    name?: string;
+
+    @IsOptional()
+    @IsString()
+    appDate?: string;
+
+    @IsOptional()
+    @IsString()
+    companyName?: string;
+
+    @IsOptional()
+    @IsString()
+    remarks?: string;
+
+    @IsOptional()
+    @IsString()
+    branchCode?: string;
+
+    @IsOptional()
+    @IsString()
+    selectedPatientId?: string;
+
+    @IsOptional()
+    @IsBoolean()
+    confirmedYellow?: boolean;
+
+    @IsArray()
+    @ValidateNested({ each: true })
+    @Type(() => BillingImportLineItemDto)
+    items: BillingImportLineItemDto[];
+
+    @IsOptional()
+    rawRow?: Record<string, any>;
+
+    @IsOptional()
+    rawAoA?: any[];
+
+    @IsOptional()
+    @IsString()
+    status?: string;
+
+    @IsOptional()
+    @IsString()
+    reason?: string;
+
+    @IsOptional()
+    @IsString()
+    previousReason?: string;
+
+    @IsOptional()
+    candidates?: any[];
+
+    @IsOptional()
+    matchedPatient?: Record<string, any> | null;
+
+    @IsOptional()
+    @IsString()
+    resolvedClinicId?: string;
+
+    @IsOptional()
+    @IsString()
+    resolvedBranchCode?: string;
+}
+
+export class BillingImportPreviewDto {
+    @IsArray()
+    @ValidateNested({ each: true })
+    @Type(() => BillingImportRowDto)
+    rows: BillingImportRowDto[];
+
+    @IsOptional()
+    @IsIn(['patient_home_branch', 'target_branch'])
+    branchMode?: 'patient_home_branch' | 'target_branch';
+
+    @IsOptional()
+    @IsString()
+    targetClinicId?: string;
+}
+
+export class BillingImportCommitDto {
+    @IsArray()
+    @ValidateNested({ each: true })
+    @Type(() => BillingImportRowDto)
+    rows: BillingImportRowDto[];
+
+    @IsOptional()
+    @IsIn(['patient_home_branch', 'target_branch'])
+    branchMode?: 'patient_home_branch' | 'target_branch';
+
+    @IsOptional()
+    @IsString()
+    targetClinicId?: string;
 }
