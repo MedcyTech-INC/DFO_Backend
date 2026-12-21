@@ -96,7 +96,7 @@ export class PatientsController {
             const useOrgScope = listScope === 'org' || hasSearch || (listScope === undefined && TenantContext.isOrgAdmin() && !clinic_id);
             const { ids: orgIds, branchMap } = await this.utils.getOrgClinicScope(supabase);
             const allowedClinicIds = useOrgScope ? orgIds : (clinic_id ? [clinic_id] : []);
-            const summaryClinicIds = (listScope === 'org' && TenantContext.isOrgAdmin()) ? orgIds : (clinic_id ? [clinic_id] : orgIds);
+            const summaryClinicIds = listScope === 'org' ? orgIds : (clinic_id ? [clinic_id] : orgIds);
             const pageNum = Math.max(1, Number(page) || 1);
             const limitNum = Math.max(1, Math.min(200, Number(limit) || 20));
             const from = (pageNum - 1) * limitNum;
@@ -165,8 +165,7 @@ export class PatientsController {
                             supabase
                                 .from('opdesk_sakhi_clinic_patients')
                                 .select('id', { count: 'exact', head: true })
-                                .gte('registration_date', curMonthStart)
-                                .lt('registration_date', curMonthEnd),
+                                .or(`and(extra_details->>reg_date.gte.${curMonthStart},extra_details->>reg_date.lt.${curMonthEnd}),and(extra_details->>reg_date.is.null,registration_date.gte.${curMonthStart},registration_date.lt.${curMonthEnd})`),
                         ),
                     ]);
 
@@ -599,6 +598,7 @@ export class PatientsController {
                         gender: r.gender || 'Other',
                         age: r.age || null,
                         status: r.statusText || 'Active',
+                        registration_date: r.regDate || null,
                         extra_details: {
                             external_patient_id: r.patientId || null,
                             reg_date: r.regDate || null,

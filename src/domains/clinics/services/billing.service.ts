@@ -83,11 +83,18 @@ export class BillingService {
         const client = this.supabaseService.getClient();
         const { ids: orgIds, branchMap, organizationId } = await this.utils.getOrgClinicScope(client);
         const targetIds =
-            filters.scope === 'org' && TenantContext.isOrgAdmin() && orgIds.length > 0
+            filters.scope === 'org' && orgIds.length > 0
                 ? orgIds
                 : [clinicId];
         const monthBounds = this.getMonthBounds(filters.month);
-        const safeSearch = filters.search ? filters.search.trim().replace(/[,\.()"]/g, '') : '';
+        const safeSearch = filters.search
+            ? filters.search
+                  .trim()
+                  .replace(/\s*\[[^\]]*\]\s*$/, '')
+                  .replace(/\s*\([^)]*\)\s*$/, '')
+                  .replace(/[,\.()"]/g, '')
+                  .trim()
+            : '';
 
         let liveQuery = client
             .from('billing_ledger')
