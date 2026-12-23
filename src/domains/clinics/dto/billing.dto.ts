@@ -185,6 +185,10 @@ export class BillingImportRowDto {
 
     @IsOptional()
     @IsString()
+    uhid?: string;
+
+    @IsOptional()
+    @IsString()
     name?: string;
 
     @IsOptional()

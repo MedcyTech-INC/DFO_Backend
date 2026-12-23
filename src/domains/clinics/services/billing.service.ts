@@ -90,11 +90,11 @@ export class BillingService {
         const monthBounds = this.getMonthBounds(filters.month);
         const safeSearch = filters.search
             ? filters.search
-                  .trim()
-                  .replace(/\s*\[[^\]]*\]\s*$/, '')
-                  .replace(/\s*\([^)]*\)\s*$/, '')
-                  .replace(/[,\.()"]/g, '')
-                  .trim()
+                .trim()
+                .replace(/\s*\[[^\]]*\]\s*$/, '')
+                .replace(/\s*\([^)]*\)\s*$/, '')
+                .replace(/[,\.()"]/g, '')
+                .trim()
             : '';
 
         let liveQuery = client
@@ -661,13 +661,17 @@ export class BillingService {
         }
 
         const byId = new Map<string, any>();
+        const byUhid = new Map<string, any>();
         const byLegacyId = new Map<string, any[]>();
         const byName = new Map<string, any[]>();
 
         for (const p of patients) {
             byId.set(p.id, p);
+            if (p.uhid) {
+                byUhid.set(String(p.uhid).trim().toUpperCase(), p);
+            }
             const extId = p.extra_details?.external_patient_id || p.extra_details?.sparta?.patient_id || '';
-            const legacyKeys = [p.uhid, extId].map((k) => String(k || '').trim().toUpperCase()).filter(Boolean);
+            const legacyKeys = [extId].map((k) => String(k || '').trim().toUpperCase()).filter(Boolean);
             for (const lk of new Set(legacyKeys)) {
                 const list = byLegacyId.get(lk) || [];
                 list.push(p);
@@ -680,12 +684,12 @@ export class BillingService {
                 byName.set(norm, list);
             }
         }
-        return { byId, byLegacyId, byName };
+        return { byId, byUhid, byLegacyId, byName };
     }
 
     private classifyBillingRows(
         rows: BillingImportRowDto[],
-        indexes: { byId: Map<string, any>; byLegacyId: Map<string, any[]>; byName: Map<string, any[]> },
+        indexes: { byId: Map<string, any>; byUhid: Map<string, any>; byLegacyId: Map<string, any[]>; byName: Map<string, any[]> },
         branchMode: 'patient_home_branch' | 'target_branch',
         defaultClinicId: string,
         branchMap: Record<string, any>,
@@ -701,6 +705,7 @@ export class BillingService {
         const red: any[] = [];
 
         for (const row of rows) {
+            const explicitUhid = String(row.uhid || '').trim().toUpperCase();
             const legacyId = String(row.patientId || '').trim().toUpperCase();
             const normName = this.normalizePersonName(row.name);
             const billDate = row.appDate ? String(row.appDate).slice(0, 10) : '';
@@ -728,6 +733,27 @@ export class BillingService {
                 matchedPatient = indexes.byId.get(row.selectedPatientId);
                 status = 'green';
                 reason = 'Resolved by Org Admin';
+            } else if (explicitUhid && indexes.byUhid.has(explicitUhid)) {
+                const p = indexes.byUhid.get(explicitUhid);
+                if (!normName || this.normalizePersonName(p.name) === normName || this.isMinorNameVariation(p.name, row.name || '') || row.confirmedYellow) {
+                    matchedPatient = p;
+                    status = 'green';
+                    reason = this.normalizePersonName(p.name) !== normName && normName ? `Matched by UHID (name variation: "${p.name}")` : '';
+                } else {
+                    status = 'yellow';
+                    reason = `OP Desk UHID "${explicitUhid}" belongs to "${p.name}" (sheet has "${row.name}")`;
+                    candidates = [{ id: p.id, uhid: p.uhid, name: p.name, mobile: p.mobile, clinic_id: p.clinic_id }];
+                }
+            } else if (legacyId && indexes.byUhid.has(legacyId)) {
+                const p = indexes.byUhid.get(legacyId);
+                if (!normName || this.normalizePersonName(p.name) === normName || this.isMinorNameVariation(p.name, row.name || '') || row.confirmedYellow) {
+                    matchedPatient = p;
+                    status = 'green';
+                } else {
+                    status = 'yellow';
+                    reason = `OP Desk UHID "${legacyId}" belongs to "${p.name}" (sheet has "${row.name}")`;
+                    candidates = [{ id: p.id, uhid: p.uhid, name: p.name, mobile: p.mobile, clinic_id: p.clinic_id }];
+                }
             } else if (legacyId) {
                 const idMatches = indexes.byLegacyId.get(legacyId) || [];
                 if (idMatches.length === 0) {
