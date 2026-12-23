@@ -1142,10 +1142,15 @@ export class PatientsController {
                             .select('condition_name, status, clinic_id')
                             .eq('patient_id', id).in('clinic_id', orgClinicIds),
                         supabase.from('opdesk_sakhi_clinic_treatments')
-                            .select('id, treatment_name, description, status, clinic_id, parent_treatment_id, cost, service_catalog_id, is_package_included')
+                            .select('id, treatment_name, description, status, clinic_id, parent_treatment_id, cost, service_catalog_id, is_package_included, created_at, updated_at')
                             .eq('patient_id', id).in('clinic_id', orgClinicIds)
-                            .in('status', ['PLANNED', 'IN_PROGRESS'])
+                            .in('status', ['PLANNED', 'IN_PROGRESS', 'COMPLETED'])
+                            .order('updated_at', { ascending: false })
                     ]);
+
+                    const allTreatments = treatmentsRes.data || [];
+                    const ongoing = allTreatments.filter((t: any) => t.status === 'PLANNED' || t.status === 'IN_PROGRESS');
+                    const completed = allTreatments.filter((t: any) => t.status === 'COMPLETED');
 
                     // Data Handling & Empty Fallbacks
                     return {
@@ -1154,7 +1159,8 @@ export class PatientsController {
                             vitals: vitalsRes.data?.length ? vitalsRes.data : [{ vital_type: 'System', vital_value: 'No Vitals Logged' }],
                             allergies: allergiesRes.data?.length ? allergiesRes.data : [{ allergy_name: 'No Known Allergies [NKA]' }],
                             medicalHistory: historyRes.data?.length ? historyRes.data : [{ condition_name: 'No Prior Medical History' }],
-                            ongoingTreatments: treatmentsRes.data?.length ? treatmentsRes.data : [{ treatment_name: 'No Active Treatments' }]
+                            ongoingTreatments: ongoing.length ? ongoing : [{ treatment_name: 'No Active Treatments' }],
+                            completedTreatments: completed
                         }
                     };
                 } catch (error: any) {
