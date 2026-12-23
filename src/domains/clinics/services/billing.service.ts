@@ -1,4 +1,5 @@
 import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import * as crypto from 'crypto';
 import { ClinicsSupabaseService } from './clinics-supabase.service';
 import { ClinicsUtilsService } from './clinics-utils.service';
@@ -239,30 +240,63 @@ export class BillingService {
             }
         }
 
-        const payload = dto.rows.map((row) => {
-            const lineTotal = this.computeLineTotal(row);
-            const paidAmount = row.status === BillingPaymentStatus.PAID ? lineTotal : Number(row.paid_amount || 0);
-            return {
-                ...(row.id ? { id: row.id } : {}),
-                clinic_id: clinicId,
-                invoice_number: row.invoice_number || `INV-${Date.now().toString().slice(-6)}`,
-                patient_id: row.patient_id || null,
-                patient_name: row.patient_name,
-                service_name: row.service_name,
-                category: row.category || 'General',
-                quantity: row.quantity,
-                unit_price: row.unit_price,
-                discount_pct: row.discount_pct ?? 0,
-                tax_pct: row.tax_pct ?? 0,
-                line_total: lineTotal,
-                paid_amount: paidAmount,
-                bill_date: row.bill_date ? String(row.bill_date).slice(0, 10) : new Date().toISOString().slice(0, 10),
-                status: row.status || (paidAmount >= lineTotal && lineTotal > 0 ? BillingPaymentStatus.PAID : BillingPaymentStatus.UNPAID),
-                payment_mode: row.payment_mode || null,
-                notes: row.notes || null,
-                updated_at: new Date().toISOString(),
-            };
-        });
+        const { branchMap } = await this.utils.getOrgClinicScope(client);
+        const branchCode = branchMap[clinicId]?.branch_code || 'OP';
+        const batchInvoiceByPatientDate = new Map<string, string>();
+
+        const payload = await Promise.all(
+            dto.rows.map(async (row) => {
+                const lineTotal = this.computeLineTotal(row);
+                const paidAmount = row.status === BillingPaymentStatus.PAID ? lineTotal : Number(row.paid_amount || 0);
+                const billDate = row.bill_date ? String(row.bill_date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+
+                let invoiceNumber = row.invoice_number;
+                if (!invoiceNumber) {
+                    const invKey = `${String(row.patient_name || '').trim().toLowerCase()}|${billDate}`;
+                    if (batchInvoiceByPatientDate.has(invKey)) {
+                        invoiceNumber = batchInvoiceByPatientDate.get(invKey)!;
+                    } else {
+                        if (process.env.LOCAL_IMPORT_SANDBOX === 'true') {
+                            const [inv] = await this.importLocalStore.allocateDailyInvoices([{ clinicId, branchCode, billDate }]);
+                            invoiceNumber = inv;
+                        } else {
+                            const { data: inv, error: rpcErr } = await client.rpc('next_daily_invoice_seq', {
+                                p_clinic_id: clinicId,
+                                p_bill_date: billDate,
+                            });
+                            if (rpcErr || !inv) {
+                                const [fallback] = await this.importLocalStore.allocateDailyInvoices([{ clinicId, branchCode, billDate }]);
+                                invoiceNumber = fallback;
+                            } else {
+                                invoiceNumber = inv as string;
+                            }
+                        }
+                        batchInvoiceByPatientDate.set(invKey, invoiceNumber);
+                    }
+                }
+
+                return {
+                    id: row.id || randomUUID(),
+                    clinic_id: clinicId,
+                    invoice_number: invoiceNumber,
+                    patient_id: row.patient_id || null,
+                    patient_name: row.patient_name,
+                    service_name: row.service_name,
+                    category: row.category || 'General',
+                    quantity: row.quantity,
+                    unit_price: row.unit_price,
+                    discount_pct: row.discount_pct ?? 0,
+                    tax_pct: row.tax_pct ?? 0,
+                    line_total: lineTotal,
+                    paid_amount: paidAmount,
+                    bill_date: billDate,
+                    status: row.status || (paidAmount >= lineTotal && lineTotal > 0 ? BillingPaymentStatus.PAID : BillingPaymentStatus.UNPAID),
+                    payment_mode: row.payment_mode || null,
+                    notes: row.notes || null,
+                    updated_at: new Date().toISOString(),
+                };
+            }),
+        );
 
         const { data, error } = await client
             .from('billing_ledger')

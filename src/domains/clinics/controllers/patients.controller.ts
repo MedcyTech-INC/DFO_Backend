@@ -115,7 +115,7 @@ export class PatientsController {
                             const safeQ = q.trim().replace(/[,\.()"]/g, '');
                             if (safeQ) {
                                 query = query.or(
-                                    `name.ilike.%${safeQ}%,mobile.ilike.%${safeQ}%,uhid.ilike.%${safeQ}%,extra_details->>external_patient_id.ilike.%${safeQ}%,extra_details->sparta->>patient_id.ilike.%${safeQ}%`,
+                                    `name.ilike.%${safeQ}%,mobile.ilike.%${safeQ}%,uhid.ilike.%${safeQ}%,email.ilike.%${safeQ}%,aadhar.ilike.%${safeQ}%,area.ilike.%${safeQ}%,city.ilike.%${safeQ}%,district.ilike.%${safeQ}%,postal_code.ilike.%${safeQ}%,emergency_contact_name.ilike.%${safeQ}%,emergency_contact_phone.ilike.%${safeQ}%,referral_doctor.ilike.%${safeQ}%,extra_details->>external_patient_id.ilike.%${safeQ}%,extra_details->sparta->>patient_id.ilike.%${safeQ}%`,
                                 );
                             }
                         }
