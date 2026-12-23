@@ -1116,10 +1116,15 @@ export class PatientsController {
                     .select('condition_name, status, clinic_id')
                     .eq('patient_id', id).in('clinic_id', orgClinicIds),
                 supabase.from('opdesk_sakhi_clinic_treatments')
-                    .select('id, treatment_name, description, status, clinic_id, parent_treatment_id, cost, service_catalog_id, is_package_included')
+                    .select('id, treatment_name, description, status, clinic_id, parent_treatment_id, cost, service_catalog_id, is_package_included, created_at, updated_at')
                     .eq('patient_id', id).in('clinic_id', orgClinicIds)
-                    .in('status', ['PLANNED', 'IN_PROGRESS'])
+                    .in('status', ['PLANNED', 'IN_PROGRESS', 'COMPLETED'])
+                    .order('updated_at', { ascending: false })
             ]);
+
+            const allTreatments = treatmentsRes.data || [];
+            const ongoing = allTreatments.filter((t: any) => t.status === 'PLANNED' || t.status === 'IN_PROGRESS');
+            const completed = allTreatments.filter((t: any) => t.status === 'COMPLETED');
 
             // Data Handling & Empty Fallbacks
             return {
@@ -1128,7 +1133,8 @@ export class PatientsController {
                     vitals: vitalsRes.data?.length ? vitalsRes.data : [{ vital_type: 'System', vital_value: 'No Vitals Logged' }],
                     allergies: allergiesRes.data?.length ? allergiesRes.data : [{ allergy_name: 'No Known Allergies [NKA]' }],
                     medicalHistory: historyRes.data?.length ? historyRes.data : [{ condition_name: 'No Prior Medical History' }],
-                    ongoingTreatments: treatmentsRes.data?.length ? treatmentsRes.data : [{ treatment_name: 'No Active Treatments' }]
+                    ongoingTreatments: ongoing.length ? ongoing : [{ treatment_name: 'No Active Treatments' }],
+                    completedTreatments: completed
                 }
             };
         } catch (error: any) {
@@ -1144,84 +1150,6 @@ export class PatientsController {
         const clinic_id = TenantContext.getClinicId();
         if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
 
-<<<<<<< HEAD
-                try {
-                    const orgClinicIds = await this.getOrgClinicIds(supabase);
-                    // Fire all 4 requests in parallel to minimize latency (scoped to same organization)
-                    const [vitalsRes, allergiesRes, historyRes, treatmentsRes] = await Promise.all([
-                        supabase.from('opdesk_sakhi_clinic_patient_vitals')
-                            .select('vital_type, vital_value, recorded_at, clinic_id')
-                            .eq('patient_id', id).in('clinic_id', orgClinicIds)
-                            .order('recorded_at', { ascending: false }).limit(100),
-                        supabase.from('opdesk_sakhi_clinic_allergies')
-                            .select('allergy_name, severity, clinic_id')
-                            .eq('patient_id', id).in('clinic_id', orgClinicIds),
-                        supabase.from('opdesk_sakhi_clinic_medical_history')
-                            .select('condition_name, status, clinic_id')
-                            .eq('patient_id', id).in('clinic_id', orgClinicIds),
-                        supabase.from('opdesk_sakhi_clinic_treatments')
-                            .select('id, treatment_name, description, status, clinic_id, parent_treatment_id, cost, service_catalog_id, is_package_included, created_at, updated_at')
-                            .eq('patient_id', id).in('clinic_id', orgClinicIds)
-                            .in('status', ['PLANNED', 'IN_PROGRESS', 'COMPLETED'])
-                            .order('updated_at', { ascending: false })
-                    ]);
-
-                    const allTreatments = treatmentsRes.data || [];
-                    const ongoing = allTreatments.filter((t: any) => t.status === 'PLANNED' || t.status === 'IN_PROGRESS');
-                    const completed = allTreatments.filter((t: any) => t.status === 'COMPLETED');
-
-                    // Data Handling & Empty Fallbacks
-                    return {
-                        success: true,
-                        data: {
-                            vitals: vitalsRes.data?.length ? vitalsRes.data : [{ vital_type: 'System', vital_value: 'No Vitals Logged' }],
-                            allergies: allergiesRes.data?.length ? allergiesRes.data : [{ allergy_name: 'No Known Allergies [NKA]' }],
-                            medicalHistory: historyRes.data?.length ? historyRes.data : [{ condition_name: 'No Prior Medical History' }],
-                            ongoingTreatments: ongoing.length ? ongoing : [{ treatment_name: 'No Active Treatments' }],
-                            completedTreatments: completed
-                        }
-                    };
-                } catch (error: any) {
-                    this.logger.error(`GET /api/patients/${id}/dashboard-metrics`, error);
-                    throw new HttpException('Parallel Fetch Failed', HttpStatus.INTERNAL_SERVER_ERROR);
-                }
-            }
-
-            @Post(':id/vitals')
-            @Permissions('can_view_patients')
-            async addVitals(@Param('id') id: string, @Body() body: any) {
-                if (!this.utils.isUuid(id)) throw new HttpException({ success: false, error: 'Invalid patient id' }, HttpStatus.BAD_REQUEST);
-                const clinic_id = TenantContext.getClinicId();
-                if (!clinic_id) throw new HttpException({ success: false, error: 'Tenant context missing' }, HttpStatus.BAD_REQUEST);
-
-                const supabase = this.supabaseService.getClient();
-                try {
-                    await this.assertPatientInOrg(supabase, id);
-                    const items = Array.isArray(body)
-                        ? body
-                        : (Array.isArray(body?.vitals) ? body.vitals : [body]);
-
-                    const validPayloads = items
-                        .map((item: any) => {
-                            const vitalType = item?.vital_type ?? item?.type;
-                            const vitalValue = item?.vital_value ?? item?.value;
-                            if (!vitalType || vitalValue === undefined || vitalValue === null || String(vitalValue).trim() === '') {
-                                return null;
-                            }
-                            return {
-                                patient_id: id,
-                                clinic_id: clinic_id,
-                                appointment_id: item.appointment_id || body?.appointment_id || null,
-                                vital_type: vitalType,
-                                vital_value: String(vitalValue),
-                                recorded_at: item.recorded_at || body?.recorded_at || new Date().toISOString()
-                            };
-                        })
-                        .filter(Boolean);
-
-                    if (validPayloads.length === 0) {
-                        throw new HttpException({ success: false, error: 'vital_type and value are required' }, HttpStatus.BAD_REQUEST);
-=======
         const supabase = this.supabaseService.getClient();
         try {
             await this.assertPatientInOrg(supabase, id);
@@ -1235,7 +1163,6 @@ export class PatientsController {
                     const vitalValue = item?.vital_value ?? item?.value;
                     if (!vitalType || vitalValue === undefined || vitalValue === null || String(vitalValue).trim() === '') {
                         return null;
->>>>>>> 665cf82c6e330ae645a24d209cda674d411e6ee1
                     }
                     return {
                         patient_id: id,
