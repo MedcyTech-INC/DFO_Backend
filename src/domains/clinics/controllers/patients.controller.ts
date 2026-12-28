@@ -1925,10 +1925,24 @@ export class PatientsController {
 
                     const unitPrice = isPackageIncluded ? 0 : Number(resolvedCost);
                     const lineTotal = isPackageIncluded ? 0 : Math.round(unitPrice * (1 + resolvedTaxPct / 100) * 100) / 100;
+                    const billDate = new Date().toISOString().slice(0, 10);
+                    let invoiceNumber = `INV-${Date.now().toString().slice(-6)}`;
+                    try {
+                        const { data: seqInv, error: seqErr } = await supabase.rpc('next_daily_invoice_seq', {
+                            p_clinic_id: clinic_id,
+                            p_bill_date: billDate,
+                        });
+                        if (!seqErr && seqInv) {
+                            invoiceNumber = seqInv as string;
+                        }
+                    } catch {
+                        // Fallback to timestamp invoice number above
+                    }
                     await supabase.from('billing_ledger').insert({
                         clinic_id,
                         treatment_id: data.id,
-                        invoice_number: `INV-${Date.now().toString().slice(-6)}`,
+                        doctor_id: data.doctor_id || null,
+                        invoice_number: invoiceNumber,
                         patient_id: id,
                         patient_name: patientRow?.name || 'Patient',
                         service_name: resolvedName,
@@ -1939,6 +1953,7 @@ export class PatientsController {
                         tax_pct: isPackageIncluded ? 0 : resolvedTaxPct,
                         line_total: lineTotal,
                         paid_amount: 0,
+                        bill_date: billDate,
                         status: isPackageIncluded ? 'paid' : 'unpaid',
                         notes: isPackageIncluded
                             ? (parentTreatmentName ? `[Included in Package: ${parentTreatmentName}]` : '[Included in Package]')

@@ -6,6 +6,7 @@ import { Permissions } from '../../../infrastructure/security/permissions.decora
 import { TenantContext } from '../../../infrastructure/context/tenant.context';
 import { BillingService } from '../services/billing.service';
 import {
+    AssignBillingDoctorDto,
     BatchUpsertBillingDto,
     BillingChatCommandDto,
     BillingImportCommitDto,
@@ -43,9 +44,30 @@ export class BillingController {
         @Query('search') search?: string,
         @Query('scope') scope?: string,
         @Query('month') month?: string,
+        @Query('doctor_id') doctor_id?: string,
     ) {
         const clinicId = this.requireClinicId();
-        return this.billingService.getLedger(clinicId, { status, search, scope, month });
+        return this.billingService.getLedger(clinicId, { status, search, scope, month, doctor_id });
+    }
+
+    @Get('doctors')
+    @ApiOperation({ summary: 'Get active doctors for billing attribution and filtering' })
+    async getDoctors(@Query('scope') scope?: string) {
+        const clinicId = this.requireClinicId();
+        return this.billingService.getBillingDoctors(clinicId, scope);
+    }
+
+    @Get('revenue-summary')
+    @ApiOperation({ summary: 'Get daily and doctor-based billing revenue summary' })
+    async getRevenueSummary(
+        @Query('scope') scope?: string,
+        @Query('month') month?: string,
+        @Query('start_date') start_date?: string,
+        @Query('end_date') end_date?: string,
+        @Query('doctor_id') doctor_id?: string,
+    ) {
+        const clinicId = this.requireClinicId();
+        return this.billingService.getRevenueSummary(clinicId, { scope, month, start_date, end_date, doctor_id });
     }
 
     @Post('import-preview')
@@ -81,10 +103,25 @@ export class BillingController {
 
     @Post('payments')
     @Permissions('can_manage_schedule')
-    @ApiOperation({ summary: 'Record a payment against a billing row' })
+    @ApiOperation({ summary: 'Record a payment or refund against a billing row' })
     async recordPayment(@Body() dto: RecordBillingPaymentDto) {
         const clinicId = this.requireClinicId();
         return this.billingService.recordPayment(clinicId, dto);
+    }
+
+    @Get(':id/payments')
+    @ApiOperation({ summary: 'Get payment and refund receipt history for a billing row' })
+    async getBillPayments(@Param('id') id: string) {
+        const clinicId = this.requireClinicId();
+        return this.billingService.getBillPayments(clinicId, id);
+    }
+
+    @Post(':id/doctor')
+    @Permissions('can_manage_schedule')
+    @ApiOperation({ summary: 'Assign or update the doctor attributed to a billing row' })
+    async assignDoctor(@Param('id') id: string, @Body() dto: AssignBillingDoctorDto) {
+        const clinicId = this.requireClinicId();
+        return this.billingService.assignDoctor(clinicId, id, dto);
     }
 
     @Get('catalog')
