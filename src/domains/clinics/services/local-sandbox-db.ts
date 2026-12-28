@@ -6,6 +6,7 @@ const SANDBOX_TABLES = new Set([
     'opdesk_sakhi_clinic_patients',
     'opdesk_sakhi_clinic_appointments',
     'billing_ledger',
+    'billing_payments',
     'opdesk_billing_dump',
 ]);
 
@@ -13,6 +14,7 @@ interface SandboxDbState {
     opdesk_sakhi_clinic_patients: any[];
     opdesk_sakhi_clinic_appointments: any[];
     billing_ledger: any[];
+    billing_payments: any[];
     opdesk_billing_dump: any[];
 }
 
@@ -252,6 +254,7 @@ export class LocalSandboxDb {
                     opdesk_sakhi_clinic_patients: parsed.opdesk_sakhi_clinic_patients || [],
                     opdesk_sakhi_clinic_appointments: parsed.opdesk_sakhi_clinic_appointments || [],
                     billing_ledger: parsed.billing_ledger || [],
+                    billing_payments: parsed.billing_payments || [],
                     opdesk_billing_dump: parsed.opdesk_billing_dump || [],
                 };
                 return this.state;
@@ -263,6 +266,7 @@ export class LocalSandboxDb {
             opdesk_sakhi_clinic_patients: [],
             opdesk_sakhi_clinic_appointments: [],
             billing_ledger: [],
+            billing_payments: [],
             opdesk_billing_dump: [],
         };
         return this.state;

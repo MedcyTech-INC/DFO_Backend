@@ -25,6 +25,17 @@ export class AppointmentsController {
         @InjectQueue('dfo_events_queue') private readonly eventsQueue: Queue,
     ) {}
 
+    private async emitEventSafe(eventName: string, payload: any) {
+        try {
+            await this.eventsQueue.add(eventName, payload, {
+                attempts: 5,
+                backoff: { type: 'exponential', delay: 1000 },
+            });
+        } catch (err: any) {
+            this.logger.warn(`Failed to enqueue ${eventName}: ${err?.message || err}`);
+        }
+    }
+
     @Get()
     async list(
         @Query('page') page = '1',
@@ -145,16 +156,17 @@ export class AppointmentsController {
 
             if (patient_id) lead_id = null; // Strip lead_id if patient is present to prevent bypass
 
+            const istNow = new Date(Date.now() + 330 * 60000);
+            const istDateStr = istNow.toISOString().split('T')[0];
+            const istTimeStr = istNow.toISOString().split('T')[1].slice(0, 5);
+
             if (appointment_date) {
                 if (isNaN(new Date(appointment_date).getTime())) throw new HttpException({ success: false, error: 'Invalid appointment_date' }, HttpStatus.BAD_REQUEST);
-                const now = new Date();
-                const localDateStr = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().split('T')[0];
-                if (appointment_date < localDateStr) {
+                if (appointment_date < istDateStr) {
                     throw new HttpException({ success: false, error: 'appointment_date cannot be in the past' }, HttpStatus.BAD_REQUEST);
                 }
             } else {
-                const now = new Date();
-                appointment_date = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().split('T')[0];
+                appointment_date = istDateStr;
             }
 
             if (start_time && !/^([01]\d|2[0-3]):?([0-5]\d)$/.test(start_time)) {
@@ -162,8 +174,14 @@ export class AppointmentsController {
             }
 
             if (!start_time) {
-                const now = new Date();
-                start_time = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().split('T')[1].slice(0, 5);
+                start_time = istTimeStr;
+            }
+
+            // Ensure start_time is padded to 5 chars (HH:MM) just in case the regex changes
+            if (start_time.length === 4) start_time = '0' + start_time;
+
+            if (appointment_date === istDateStr && start_time < istTimeStr) {
+                throw new HttpException({ success: false, error: 'Cannot book an appointment in the past (IST)' }, HttpStatus.BAD_REQUEST);
             }
 
             if (!end_time) {
@@ -371,9 +389,9 @@ export class AppointmentsController {
             }
 
             const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.APPOINTMENT_CREATED, new AppointmentEvent(
+            await this.emitEventSafe(DFO_EVENTS.APPOINTMENT_CREATED, new AppointmentEvent(
                 clinic_id, actor_id, data.id, { action: 'create_appointment' }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            ));
 
             return { success: true, data };
         } catch (error: any) {
@@ -434,17 +452,23 @@ export class AppointmentsController {
             let appointment_date = body.appointment_date ?? appointment.appointment_date;
             let start_time = body.start_time ?? appointment.start_time;
 
+            const istNow = new Date(Date.now() + 330 * 60000);
+            const istDateStr = istNow.toISOString().split('T')[0];
+            const istTimeStr = istNow.toISOString().split('T')[1].slice(0, 5);
+
             if (body.appointment_date) {
                 if (isNaN(new Date(body.appointment_date).getTime())) throw new HttpException({ success: false, error: 'Invalid appointment_date format' }, HttpStatus.BAD_REQUEST);
-                const now = new Date();
-                const localDateStr = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().split('T')[0];
-                if (body.appointment_date < localDateStr) {
+                if (body.appointment_date < istDateStr) {
                     throw new HttpException({ success: false, error: 'appointment_date cannot be in the past' }, HttpStatus.BAD_REQUEST);
                 }
             }
 
             if (body.start_time && !/^([01]\d|2[0-3]):?([0-5]\d)$/.test(body.start_time)) {
                 throw new HttpException({ success: false, error: 'Invalid start_time format (HH:MM expected)' }, HttpStatus.BAD_REQUEST);
+            }
+
+            if (appointment_date === istDateStr && start_time && String(start_time).slice(0, 5) < istTimeStr) {
+                throw new HttpException({ success: false, error: 'Cannot reschedule an appointment to a past time (IST)' }, HttpStatus.BAD_REQUEST);
             }
 
             let endTime = body.end_time;
@@ -551,9 +575,9 @@ export class AppointmentsController {
             await this.utils.backfillPatientSnapshot(supabase, id);
 
             const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.APPOINTMENT_UPDATED, new AppointmentEvent(
+            await this.emitEventSafe(DFO_EVENTS.APPOINTMENT_UPDATED, new AppointmentEvent(
                 clinic_id, actor_id, id, { action: 'update_appointment' }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            ));
 
             return { success: true, data };
         } catch (error: any) {
@@ -639,9 +663,9 @@ export class AppointmentsController {
             }
 
             const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.APPOINTMENT_STATUS_CHANGED, new AppointmentEvent(
+            await this.emitEventSafe(DFO_EVENTS.APPOINTMENT_STATUS_CHANGED, new AppointmentEvent(
                 clinic_id, actor_id, id, { action: 'update_appointment_status', previousStatus: appointment.status, newStatus: status }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            ));
 
             return { success: true, data };
         } catch (error: any) {
@@ -716,9 +740,9 @@ export class AppointmentsController {
 
             // Trigger events
             const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.APPOINTMENT_CREATED, new AppointmentEvent(
+            await this.emitEventSafe(DFO_EVENTS.APPOINTMENT_CREATED, new AppointmentEvent(
                 clinic_id, actor_id, appointment.id, { action: 'walk_in_express' }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            ));
 
             return { success: true, data: appointment, token: tokenNumber };
         } catch (error: any) {
@@ -787,9 +811,9 @@ export class AppointmentsController {
                     .maybeSingle();
 
                 const actor_id = TenantContext.getUserId();
-                await this.eventsQueue.add(DFO_EVENTS.APPOINTMENT_STATUS_CHANGED, new AppointmentEvent(
+                await this.emitEventSafe(DFO_EVENTS.APPOINTMENT_STATUS_CHANGED, new AppointmentEvent(
                     clinic_id, actor_id, id, { action: 'update_appointment_status', previousStatus: appointment.status, newStatus: 'Checked-In' }
-                ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+                ));
 
                 return {
                     success: true,
@@ -929,21 +953,21 @@ export class AppointmentsController {
 
             // 8. Emit Events
             const actor_id = TenantContext.getUserId();
-            await this.eventsQueue.add(DFO_EVENTS.PATIENT_CREATED, new PatientEvent(
+            await this.emitEventSafe(DFO_EVENTS.PATIENT_CREATED, new PatientEvent(
                 clinic_id, actor_id, patient_id, { action: 'create_patient_from_lead', lead_id: appointment.lead_id, appointment_id: id }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            ));
 
-            await this.eventsQueue.add(DFO_EVENTS.LEAD_UPDATED, new LeadEvent(
+            await this.emitEventSafe(DFO_EVENTS.LEAD_UPDATED, new LeadEvent(
                 clinic_id, actor_id, appointment.lead_id, { action: 'convert_lead', status: 'Converted', patient_id }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            ));
 
-            await this.eventsQueue.add(DFO_EVENTS.APPOINTMENT_UPDATED, new AppointmentEvent(
+            await this.emitEventSafe(DFO_EVENTS.APPOINTMENT_UPDATED, new AppointmentEvent(
                 clinic_id, actor_id, id, { action: 'link_converted_patient', patient_id }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            ));
 
-            await this.eventsQueue.add(DFO_EVENTS.APPOINTMENT_STATUS_CHANGED, new AppointmentEvent(
+            await this.emitEventSafe(DFO_EVENTS.APPOINTMENT_STATUS_CHANGED, new AppointmentEvent(
                 clinic_id, actor_id, id, { action: 'update_appointment_status', previousStatus: appointment.status, newStatus: 'Checked-In' }
-            ), { attempts: 5, backoff: { type: 'exponential', delay: 1000 } });
+            ));
 
             return {
                 success: true,

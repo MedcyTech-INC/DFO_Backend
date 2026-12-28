@@ -116,6 +116,14 @@ export class QMSQueueController {
             throw new BadRequestException('doctor_id, date, time, mobile, and name are required');
         }
 
+        const istNow = new Date(Date.now() + 330 * 60000);
+        const istDateStr = istNow.toISOString().split('T')[0];
+        const istTimeStr = istNow.toISOString().split('T')[1].slice(0, 5);
+        const normTime = String(time).slice(0, 5);
+        if (date < istDateStr || (date === istDateStr && normTime < istTimeStr)) {
+            throw new BadRequestException('Cannot book an appointment in the past (IST)');
+        }
+
         const supabase = this.supabaseService.getClient();
         
         // 1. Search Patient / Create/Reuse

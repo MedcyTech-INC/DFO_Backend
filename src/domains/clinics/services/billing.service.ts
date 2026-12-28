@@ -6,12 +6,14 @@ import { ClinicsUtilsService } from './clinics-utils.service';
 import { ImportLocalStoreService } from './import-local-store.service';
 import { TenantContext } from '../../../infrastructure/context/tenant.context';
 import {
+    AssignBillingDoctorDto,
     BatchUpsertBillingDto,
     BillingChatCommandDto,
     BillingImportCommitDto,
     BillingImportPreviewDto,
     BillingImportRowDto,
     BillingLedgerRowDto,
+    BillingPaymentEntryType,
     BillingPaymentMode,
     BillingPaymentStatus,
     BulkUpsertServiceCatalogDto,
@@ -80,7 +82,134 @@ export class BillingService {
         return match ? match[1] : null;
     }
 
-    async getLedger(clinicId: string, filters: { status?: string; search?: string; scope?: string; month?: string }) {
+    private isAdminUser(): boolean {
+        return (
+            TenantContext.isOrgAdmin() ||
+            TenantContext.isClinicAdmin() ||
+            TenantContext.isSuperAdmin() ||
+            String(TenantContext.getRole() || '').toLowerCase() === 'admin'
+        );
+    }
+
+    private computeEffectivePaid(row: any): number {
+        if (String(row.status || '').toLowerCase() === BillingPaymentStatus.VOID) return 0;
+        const total = Number(row.line_total || 0);
+        const rawPaid = Number(row.paid_amount || 0);
+        if (rawPaid > 0) return Math.min(total > 0 ? total : rawPaid, Math.round(rawPaid * 100) / 100);
+        if (String(row.status || '').toLowerCase() === BillingPaymentStatus.PAID && total > 0) {
+            return Math.round(total * 100) / 100;
+        }
+        return 0;
+    }
+
+    private computeBalanceDue(row: any): number {
+        if (String(row.status || '').toLowerCase() === BillingPaymentStatus.VOID) return 0;
+        const total = Number(row.line_total || 0);
+        const paid = this.computeEffectivePaid(row);
+        return Math.max(0, Math.round((total - paid) * 100) / 100);
+    }
+
+    private formatUserName(u: any): string {
+        if (!u) return '';
+        const full = [u.first_name, u.last_name].filter(Boolean).join(' ').trim();
+        return full || u.email || 'Unknown';
+    }
+
+    private async loadUsersMap(client: any, userIds: string[]): Promise<Map<string, { id: string; name: string; specialization?: string | null }>> {
+        const map = new Map<string, { id: string; name: string; specialization?: string | null }>();
+        const unique = Array.from(new Set(userIds.filter((id) => typeof id === 'string' && this.utils.isUuid(id))));
+        if (unique.length === 0) return map;
+        try {
+            const { data } = await client
+                .from('opdesk_sakhi_clinic_users')
+                .select('id, first_name, last_name, specialization')
+                .in('id', unique);
+            for (const u of data || []) {
+                map.set(u.id, {
+                    id: u.id,
+                    name: this.formatUserName(u),
+                    specialization: u.specialization || null,
+                });
+            }
+        } catch (err: any) {
+            this.logger.warn(`loadUsersMap failed: ${err?.message}`);
+        }
+        return map;
+    }
+
+    private async allocateReceiptNumber(client: any, clinicId: string, paidDate: string, branchCode?: string): Promise<string> {
+        const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(String(paidDate || ''))
+            ? String(paidDate).slice(0, 10)
+            : new Date().toISOString().slice(0, 10);
+        if (process.env.LOCAL_IMPORT_SANDBOX !== 'true') {
+            try {
+                const { data: rcp, error } = await client.rpc('next_daily_receipt_seq', {
+                    p_clinic_id: clinicId,
+                    p_paid_date: safeDate,
+                });
+                if (!error && rcp) {
+                    return rcp as string;
+                }
+            } catch {
+                // Fall through to unique fallback below
+            }
+        }
+        const branch = String(branchCode || 'CLINIC').toUpperCase().replace(/[^A-Z0-9]/g, '') || 'CLINIC';
+        const compact = safeDate.replace(/-/g, '');
+        const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+        return `RCP-${branch}-${compact}-${suffix}`;
+    }
+
+    async getBillingDoctors(clinicId: string, scope?: string) {
+        const client = this.supabaseService.getClient();
+        const { ids: orgIds } = await this.utils.getOrgClinicScope(client);
+        const targetIds = scope === 'org' && orgIds.length > 0 ? orgIds : [clinicId];
+
+        const { data: staffRows } = await client
+            .from('opdesk_clinic_staff')
+            .select('user_id')
+            .in('clinic_id', targetIds)
+            .eq('is_active', true)
+            .ilike('role', 'doctor');
+
+        const staffIds = Array.from(
+            new Set((staffRows || []).map((r: any) => r.user_id).filter((id: any) => typeof id === 'string' && this.utils.isUuid(id))),
+        );
+        let query = client
+            .from('opdesk_sakhi_clinic_users')
+            .select('id, first_name, last_name, specialization, role, clinic_id, is_super_admin, is_org_admin, is_clinic_admin')
+            .eq('is_active', true)
+            .ilike('role', 'doctor')
+            .order('first_name', { ascending: true });
+
+        if (staffIds.length > 0) {
+            query = query.or(`clinic_id.in.(${targetIds.join(',')}),id.in.(${staffIds.join(',')})`);
+        } else {
+            query = query.in('clinic_id', targetIds);
+        }
+
+        const { data, error } = await query;
+        if (error) {
+            this.logger.warn(`getBillingDoctors failed: ${error.message}`);
+            return { success: false, data: [], error: error.message };
+        }
+        const doctors = (data || [])
+            .filter((d: any) => {
+                if (d.is_super_admin || d.is_org_admin || d.is_clinic_admin) return false;
+                if (String(d.role || '').trim().toLowerCase() !== 'doctor') return false;
+                return true;
+            })
+            .map((d: any) => ({
+                id: d.id,
+                name: this.formatUserName(d),
+                specialization: d.specialization || null,
+                role: d.role || 'Doctor',
+                clinic_id: d.clinic_id,
+            }));
+        return { success: true, data: doctors };
+    }
+
+    async getLedger(clinicId: string, filters: { status?: string; search?: string; scope?: string; month?: string; doctor_id?: string }) {
         const client = this.supabaseService.getClient();
         const { ids: orgIds, branchMap, organizationId } = await this.utils.getOrgClinicScope(client);
         const targetIds =
@@ -110,7 +239,18 @@ export class BillingService {
         }
 
         if (filters.status && filters.status !== 'all') {
-            liveQuery = liveQuery.eq('status', filters.status);
+            if (filters.status === 'pending') {
+                liveQuery = liveQuery.in('status', [BillingPaymentStatus.UNPAID, BillingPaymentStatus.PARTIAL]);
+            } else {
+                liveQuery = liveQuery.eq('status', filters.status);
+            }
+        }
+        if (filters.doctor_id && filters.doctor_id !== 'all') {
+            if (filters.doctor_id === 'unassigned') {
+                liveQuery = liveQuery.is('doctor_id', null);
+            } else if (this.utils.isUuid(filters.doctor_id)) {
+                liveQuery = liveQuery.eq('doctor_id', filters.doctor_id);
+            }
         }
         if (safeSearch) {
             liveQuery = liveQuery.or(
@@ -128,6 +268,9 @@ export class BillingService {
             this.logger.warn(`opdesk_billing_dump query failed: ${dumpRes.error.message}`);
         }
 
+        const doctorIds = (liveRes.data || []).map((r: any) => r.doctor_id).filter(Boolean);
+        const doctorsMap = await this.loadUsersMap(client, doctorIds);
+
         const liveRows = (liveRes.data || [])
             .map((r: any) => {
                 const resolvedBillDate =
@@ -136,8 +279,14 @@ export class BillingService {
                     this.parseBillDateFromNotes(r.notes) ||
                     (r.created_at ? String(r.created_at).slice(0, 10) : null) ||
                     (r.updated_at ? String(r.updated_at).slice(0, 10) : null);
+                const docInfo = r.doctor_id ? doctorsMap.get(r.doctor_id) : null;
+                const effectivePaid = this.computeEffectivePaid(r);
+                const balanceDue = this.computeBalanceDue(r);
                 return {
                     ...r,
+                    paid_amount: effectivePaid,
+                    balance_due: balanceDue,
+                    doctor_name: docInfo?.name || null,
                     bill_date: resolvedBillDate,
                     branch_code: branchMap[r.clinic_id]?.branch_code || null,
                     branch_name: branchMap[r.clinic_id]?.name || null,
@@ -165,6 +314,9 @@ export class BillingService {
                 tax_pct: 0,
                 line_total: Number(r.amount || 0),
                 paid_amount: Number(r.amount || 0),
+                balance_due: 0,
+                doctor_id: null,
+                doctor_name: null,
                 status: BillingPaymentStatus.PAID,
                 payment_mode: (String(r.payment_mode || '').toLowerCase() as any) || '',
                 bill_date: r.app_date
@@ -175,7 +327,11 @@ export class BillingService {
                 notes: r.row_remark || 'Imported Sparta Billing',
             }))
             .filter((row: any) => {
-                if (filters.status && filters.status !== 'all' && row.status !== filters.status) return false;
+                if (filters.status && filters.status !== 'all') {
+                    if (filters.status === 'pending') return false;
+                    if (row.status !== filters.status) return false;
+                }
+                if (filters.doctor_id && filters.doctor_id !== 'all' && filters.doctor_id !== 'unassigned') return false;
                 if (monthBounds) {
                     if (!row.bill_date) return false;
                     const d = String(row.bill_date).slice(0, 10);
@@ -199,15 +355,21 @@ export class BillingService {
         });
 
         const summary = combined.reduce(
-            (acc: { grand: number; paid: number; due: number; count: number }, r: any) => {
-                const total = Number(r.line_total || 0);
-                acc.grand += total;
+            (acc: { grand: number; paid: number; due: number; count: number; pending_count: number }, r: any) => {
                 acc.count += 1;
-                if (r.status === BillingPaymentStatus.PAID) acc.paid += total;
-                else if (r.status !== BillingPaymentStatus.VOID) acc.due += Math.max(0, total - Number(r.paid_amount || 0));
+                if (r.status === BillingPaymentStatus.VOID) return acc;
+                const total = Number(r.line_total || 0);
+                const paid = this.computeEffectivePaid(r);
+                const due = Math.max(0, Math.round((total - paid) * 100) / 100);
+                acc.grand = Math.round((acc.grand + total) * 100) / 100;
+                acc.paid = Math.round((acc.paid + paid) * 100) / 100;
+                acc.due = Math.round((acc.due + due) * 100) / 100;
+                if (r.status === BillingPaymentStatus.UNPAID || r.status === BillingPaymentStatus.PARTIAL) {
+                    acc.pending_count += 1;
+                }
                 return acc;
             },
-            { grand: 0, paid: 0, due: 0, count: 0 },
+            { grand: 0, paid: 0, due: 0, count: 0, pending_count: 0 },
         );
 
         return { success: true, data: combined, summary };
@@ -243,12 +405,35 @@ export class BillingService {
         const { branchMap } = await this.utils.getOrgClinicScope(client);
         const branchCode = branchMap[clinicId]?.branch_code || 'OP';
         const batchInvoiceByPatientDate = new Map<string, string>();
+        const actorId = TenantContext.getUserId();
+
+        // Check which IDs already exist so initial payment receipts are created only for brand-new rows
+        const incomingIds = dto.rows.map((r) => r.id).filter((id): id is string => Boolean(id));
+        const existingIds = new Set<string>();
+        if (incomingIds.length > 0) {
+            const { data: found } = await client
+                .from('billing_ledger')
+                .select('id')
+                .in('id', incomingIds);
+            for (const f of found || []) existingIds.add(f.id);
+        }
 
         const payload = await Promise.all(
             dto.rows.map(async (row) => {
                 const lineTotal = this.computeLineTotal(row);
-                const paidAmount = row.status === BillingPaymentStatus.PAID ? lineTotal : Number(row.paid_amount || 0);
+                const rawPaid = row.status === BillingPaymentStatus.PAID
+                    ? lineTotal
+                    : Math.max(0, Number(row.paid_amount || 0));
+                const paidAmount = Math.min(lineTotal, Math.round(rawPaid * 100) / 100);
                 const billDate = row.bill_date ? String(row.bill_date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+
+                let resolvedStatus = row.status;
+                if (resolvedStatus !== BillingPaymentStatus.VOID) {
+                    if (paidAmount >= lineTotal && lineTotal > 0) resolvedStatus = BillingPaymentStatus.PAID;
+                    else if (paidAmount > 0) resolvedStatus = BillingPaymentStatus.PARTIAL;
+                    else if (resolvedStatus === BillingPaymentStatus.PAID && lineTotal === 0) resolvedStatus = BillingPaymentStatus.PAID;
+                    else resolvedStatus = BillingPaymentStatus.UNPAID;
+                }
 
                 let invoiceNumber = row.invoice_number;
                 if (!invoiceNumber) {
@@ -275,11 +460,14 @@ export class BillingService {
                     }
                 }
 
+                const cleanDoctorId = row.doctor_id && this.utils.isUuid(row.doctor_id) ? row.doctor_id : null;
+
                 return {
                     id: row.id || randomUUID(),
                     clinic_id: clinicId,
                     invoice_number: invoiceNumber,
                     patient_id: row.patient_id || null,
+                    doctor_id: cleanDoctorId,
                     patient_name: row.patient_name,
                     service_name: row.service_name,
                     category: row.category || 'General',
@@ -290,7 +478,7 @@ export class BillingService {
                     line_total: lineTotal,
                     paid_amount: paidAmount,
                     bill_date: billDate,
-                    status: row.status || (paidAmount >= lineTotal && lineTotal > 0 ? BillingPaymentStatus.PAID : BillingPaymentStatus.UNPAID),
+                    status: resolvedStatus,
                     payment_mode: row.payment_mode || null,
                     notes: row.notes || null,
                     updated_at: new Date().toISOString(),
@@ -308,6 +496,51 @@ export class BillingService {
             return { success: false, error: error.message };
         }
 
+        // Insert initial billing_payments receipt for brand-new rows that were saved with a positive payment
+        if (process.env.LOCAL_IMPORT_SANDBOX !== 'true') {
+            const newPaidRows = (data || []).filter(
+                (saved: any) =>
+                    saved?.id &&
+                    !existingIds.has(saved.id) &&
+                    saved.status !== BillingPaymentStatus.VOID &&
+                    Number(saved.paid_amount || 0) > 0,
+            );
+            if (newPaidRows.length > 0) {
+                try {
+                    const paymentInserts = await Promise.all(
+                        newPaidRows.map(async (saved: any) => {
+                            const paidDate = saved.bill_date
+                                ? String(saved.bill_date).slice(0, 10)
+                                : new Date().toISOString().slice(0, 10);
+                            const mode = saved.payment_mode && Object.values(BillingPaymentMode).includes(saved.payment_mode)
+                                ? saved.payment_mode
+                                : BillingPaymentMode.CASH;
+                            const receiptNo = await this.allocateReceiptNumber(client, clinicId, paidDate, branchCode);
+                            return {
+                                clinic_id: clinicId,
+                                billing_id: saved.id,
+                                receipt_number: receiptNo,
+                                entry_type: BillingPaymentEntryType.PAYMENT,
+                                amount: Number(saved.paid_amount),
+                                payment_mode: mode,
+                                paid_date: paidDate,
+                                paid_at: new Date().toISOString(),
+                                collected_by: actorId && this.utils.isUuid(actorId) ? actorId : null,
+                                source: 'manual',
+                                notes: saved.status === BillingPaymentStatus.PARTIAL ? 'Initial partial payment' : 'Full payment on bill creation',
+                            };
+                        }),
+                    );
+                    const { error: payErr } = await client.from('billing_payments').insert(paymentInserts);
+                    if (payErr) {
+                        this.logger.warn(`Initial billing_payments insert warning: ${payErr.message}`);
+                    }
+                } catch (payEx: any) {
+                    this.logger.warn(`Initial billing_payments insert skipped: ${payEx?.message}`);
+                }
+            }
+        }
+
         const billDateEntries = (data || [])
             .map((saved: any, idx: number) => {
                 const bd = dto.rows[idx]?.bill_date;
@@ -318,12 +551,136 @@ export class BillingService {
             await this.importLocalStore.setBillDates(billDateEntries);
         }
 
-        return { success: true, data: data || [] };
+        const doctorIds = (data || []).map((r: any) => r.doctor_id).filter(Boolean);
+        const doctorsMap = await this.loadUsersMap(client, doctorIds);
+        const enriched = (data || []).map((r: any) => ({
+            ...r,
+            doctor_name: r.doctor_id ? doctorsMap.get(r.doctor_id)?.name || null : null,
+            balance_due: this.computeBalanceDue(r),
+        }));
+
+        return { success: true, data: enriched };
+    }
+
+    async getBillPayments(clinicId: string, billingId: string) {
+        if (!this.utils.isUuid(billingId)) {
+            throw new HttpException({ success: false, error: 'Invalid bill id' }, HttpStatus.BAD_REQUEST);
+        }
+        const client = this.supabaseService.getClient();
+        const { ids: orgIds } = await this.utils.getOrgClinicScope(client);
+        const allowedClinicIds = orgIds.length > 0 ? orgIds : [clinicId];
+
+        const { data: bill, error: billErr } = await client
+            .from('billing_ledger')
+            .select('id, clinic_id, invoice_number, line_total, paid_amount, status, doctor_id')
+            .in('clinic_id', allowedClinicIds)
+            .eq('id', billingId)
+            .maybeSingle();
+
+        if (billErr || !bill) {
+            throw new HttpException({ success: false, error: 'Bill not found' }, HttpStatus.NOT_FOUND);
+        }
+
+        const { data: payments, error } = await client
+            .from('billing_payments')
+            .select('*')
+            .eq('billing_id', billingId)
+            .order('paid_date', { ascending: false })
+            .order('created_at', { ascending: false });
+
+        if (error) {
+            this.logger.warn(`getBillPayments failed: ${error.message}`);
+            return { success: false, error: error.message, data: [] };
+        }
+
+        const collectorIds = (payments || []).map((p: any) => p.collected_by).filter(Boolean);
+        const usersMap = await this.loadUsersMap(client, collectorIds);
+
+        const enriched = (payments || []).map((p: any) => ({
+            ...p,
+            collected_by_name: p.collected_by ? usersMap.get(p.collected_by)?.name || null : null,
+        }));
+
+        return {
+            success: true,
+            data: enriched,
+            bill: {
+                ...bill,
+                paid_amount: this.computeEffectivePaid(bill),
+                balance_due: this.computeBalanceDue(bill),
+            },
+        };
+    }
+
+    async assignDoctor(clinicId: string, billingId: string, dto: AssignBillingDoctorDto) {
+        if (!this.utils.isUuid(billingId)) {
+            throw new HttpException({ success: false, error: 'Invalid bill id' }, HttpStatus.BAD_REQUEST);
+        }
+        const client = this.supabaseService.getClient();
+        const { ids: orgIds } = await this.utils.getOrgClinicScope(client);
+        const allowedClinicIds = orgIds.length > 0 ? orgIds : [clinicId];
+
+        const { data: existing, error: fetchErr } = await client
+            .from('billing_ledger')
+            .select('id, clinic_id')
+            .in('clinic_id', allowedClinicIds)
+            .eq('id', billingId)
+            .maybeSingle();
+
+        if (fetchErr || !existing) {
+            throw new HttpException({ success: false, error: 'Bill not found' }, HttpStatus.NOT_FOUND);
+        }
+
+        const nextDoctorId = dto.doctor_id ? String(dto.doctor_id).trim() : null;
+        if (nextDoctorId && !this.utils.isUuid(nextDoctorId)) {
+            throw new HttpException({ success: false, error: 'Invalid doctor_id' }, HttpStatus.BAD_REQUEST);
+        }
+
+        let doctorName: string | null = null;
+        if (nextDoctorId) {
+            const { data: docRow } = await client
+                .from('opdesk_sakhi_clinic_users')
+                .select('id, first_name, last_name, clinic_id')
+                .eq('id', nextDoctorId)
+                .maybeSingle();
+            if (!docRow) {
+                throw new HttpException({ success: false, error: 'Doctor not found' }, HttpStatus.BAD_REQUEST);
+            }
+            doctorName = this.formatUserName(docRow);
+        }
+
+        const { data, error } = await client
+            .from('billing_ledger')
+            .update({ doctor_id: nextDoctorId, updated_at: new Date().toISOString() })
+            .eq('id', billingId)
+            .select()
+            .single();
+
+        if (error) {
+            return { success: false, error: error.message };
+        }
+        return {
+            success: true,
+            data: {
+                ...data,
+                doctor_name: doctorName,
+                paid_amount: this.computeEffectivePaid(data),
+                balance_due: this.computeBalanceDue(data),
+            },
+        };
     }
 
     async recordPayment(clinicId: string, dto: RecordBillingPaymentDto) {
+        const entryType = dto.entry_type || BillingPaymentEntryType.PAYMENT;
+        if (entryType === BillingPaymentEntryType.REFUND && !this.isAdminUser()) {
+            throw new HttpException(
+                { success: false, error: 'Forbidden: Only Admin or Org Admin can issue refunds.' },
+                HttpStatus.FORBIDDEN,
+            );
+        }
+
         const client = this.supabaseService.getClient();
-        const { ids: orgIds } = await this.utils.getOrgClinicScope(client);
+        const { ids: orgIds, branchMap } = await this.utils.getOrgClinicScope(client);
         const allowedClinicIds = orgIds.length > 0 ? orgIds : [clinicId];
 
         const { data: existing, error: fetchError } = await client
@@ -337,36 +694,410 @@ export class BillingService {
             return { success: false, error: fetchError?.message || 'Invoice row not found' };
         }
 
-        const expectedPaid = Number(existing.paid_amount || 0);
-        const newPaid = expectedPaid + Number(dto.amount);
-        const total = Number(existing.line_total || 0);
+        if (String(existing.status || '').toLowerCase() === BillingPaymentStatus.VOID) {
+            throw new HttpException(
+                { success: false, error: 'Cannot record payments or refunds on a voided bill.' },
+                HttpStatus.BAD_REQUEST,
+            );
+        }
+
+        const amount = Math.round(Number(dto.amount || 0) * 100) / 100;
+        if (!Number.isFinite(amount) || amount <= 0) {
+            throw new HttpException({ success: false, error: 'Amount must be greater than 0.' }, HttpStatus.BAD_REQUEST);
+        }
+
+        const total = Math.round(Number(existing.line_total || 0) * 100) / 100;
+        const currentPaid = this.computeEffectivePaid(existing);
+        let newPaid = currentPaid;
+
+        if (entryType === BillingPaymentEntryType.PAYMENT) {
+            const remaining = Math.max(0, Math.round((total - currentPaid) * 100) / 100);
+            if (remaining <= 0) {
+                throw new HttpException({ success: false, error: 'This bill is already fully paid.' }, HttpStatus.BAD_REQUEST);
+            }
+            if (amount > remaining + 0.001) {
+                throw new HttpException(
+                    { success: false, error: `Amount exceeds remaining balance due (₹${remaining.toFixed(2)}).` },
+                    HttpStatus.BAD_REQUEST,
+                );
+            }
+            newPaid = Math.min(total, Math.round((currentPaid + amount) * 100) / 100);
+        } else {
+            if (currentPaid <= 0) {
+                throw new HttpException({ success: false, error: 'No paid amount is available to refund.' }, HttpStatus.BAD_REQUEST);
+            }
+            if (amount > currentPaid + 0.001) {
+                throw new HttpException(
+                    { success: false, error: `Refund amount cannot exceed paid amount (₹${currentPaid.toFixed(2)}).` },
+                    HttpStatus.BAD_REQUEST,
+                );
+            }
+            newPaid = Math.max(0, Math.round((currentPaid - amount) * 100) / 100);
+        }
+
         const status =
-            newPaid >= total ? BillingPaymentStatus.PAID : newPaid > 0 ? BillingPaymentStatus.PARTIAL : BillingPaymentStatus.UNPAID;
+            newPaid >= total && total > 0
+                ? BillingPaymentStatus.PAID
+                : newPaid > 0
+                    ? BillingPaymentStatus.PARTIAL
+                    : BillingPaymentStatus.UNPAID;
+
+        const paidDate = dto.paid_date && /^\d{4}-\d{2}-\d{2}$/.test(dto.paid_date.trim())
+            ? dto.paid_date.trim()
+            : new Date().toISOString().slice(0, 10);
 
         // Optimistic lock on paid_amount prevents concurrent double-payment overwrites
-        const { data, error } = await client
+        let updateQuery = client
             .from('billing_ledger')
             .update({
                 paid_amount: newPaid,
                 status,
-                payment_mode: dto.mode,
+                ...(entryType === BillingPaymentEntryType.PAYMENT ? { payment_mode: dto.mode } : {}),
                 updated_at: new Date().toISOString(),
             })
-            .eq('id', dto.invoice_id)
-            .eq('paid_amount', expectedPaid)
-            .select()
-            .maybeSingle();
+            .eq('id', dto.invoice_id);
 
-        if (error) {
-            return { success: false, error: error.message };
+        if (existing.paid_amount === null || existing.paid_amount === undefined) {
+            updateQuery = updateQuery.is('paid_amount', null);
+        } else {
+            updateQuery = updateQuery.eq('paid_amount', existing.paid_amount);
         }
-        if (!data) {
+
+        const { data: updatedLedger, error: updateErr } = await updateQuery.select().maybeSingle();
+
+        if (updateErr) {
+            return { success: false, error: updateErr.message };
+        }
+        if (!updatedLedger) {
             throw new HttpException(
                 { success: false, error: 'Payment conflict detected. Please refresh and try again.' },
                 HttpStatus.CONFLICT,
             );
         }
-        return { success: true, data };
+
+        // Record receipt row in billing_payments; roll back billing_ledger if insert fails
+        const branchCode = branchMap[existing.clinic_id]?.branch_code || 'CLINIC';
+        const receiptNumber = await this.allocateReceiptNumber(client, existing.clinic_id, paidDate, branchCode);
+        const actorId = TenantContext.getUserId();
+
+        const { data: savedPayment, error: payErr } = await client
+            .from('billing_payments')
+            .insert({
+                clinic_id: existing.clinic_id,
+                billing_id: existing.id,
+                receipt_number: receiptNumber,
+                entry_type: entryType,
+                amount,
+                payment_mode: dto.mode,
+                reference_no: dto.reference_no?.trim() || null,
+                paid_date: paidDate,
+                paid_at: new Date().toISOString(),
+                collected_by: actorId && this.utils.isUuid(actorId) ? actorId : null,
+                source: 'manual',
+                notes: dto.notes?.trim() || null,
+            })
+            .select()
+            .single();
+
+        if (payErr) {
+            this.logger.error(`billing_payments insert failed, rolling back ledger ${existing.id}: ${payErr.message}`);
+            await client
+                .from('billing_ledger')
+                .update({
+                    paid_amount: existing.paid_amount ?? 0,
+                    status: existing.status,
+                    payment_mode: existing.payment_mode ?? null,
+                    updated_at: new Date().toISOString(),
+                })
+                .eq('id', existing.id);
+            return { success: false, error: `Failed to save payment receipt: ${payErr.message}` };
+        }
+
+        const usersMap = await this.loadUsersMap(
+            client,
+            [updatedLedger.doctor_id, savedPayment.collected_by].filter(Boolean),
+        );
+
+        return {
+            success: true,
+            data: {
+                ...updatedLedger,
+                doctor_name: updatedLedger.doctor_id ? usersMap.get(updatedLedger.doctor_id)?.name || null : null,
+                paid_amount: this.computeEffectivePaid(updatedLedger),
+                balance_due: this.computeBalanceDue(updatedLedger),
+            },
+            payment: {
+                ...savedPayment,
+                collected_by_name: savedPayment.collected_by ? usersMap.get(savedPayment.collected_by)?.name || null : null,
+            },
+        };
+    }
+
+    async getRevenueSummary(
+        clinicId: string,
+        filters: { scope?: string; month?: string; start_date?: string; end_date?: string; doctor_id?: string },
+    ) {
+        const client = this.supabaseService.getClient();
+        const { ids: orgIds } = await this.utils.getOrgClinicScope(client);
+        const targetIds = filters.scope === 'org' && orgIds.length > 0 ? orgIds : [clinicId];
+
+        const monthBounds = this.getMonthBounds(filters.month);
+        const startDate = filters.start_date && /^\d{4}-\d{2}-\d{2}$/.test(filters.start_date)
+            ? filters.start_date
+            : monthBounds?.startDate || null;
+        const endDateExclusive = monthBounds?.nextMonthStartDate || null;
+        const endDateInclusive = filters.end_date && /^\d{4}-\d{2}-\d{2}$/.test(filters.end_date)
+            ? filters.end_date
+            : null;
+
+        // 1. Load bills in date range
+        let billsQuery = client
+            .from('billing_ledger')
+            .select('id, clinic_id, bill_date, line_total, paid_amount, status, doctor_id, created_at')
+            .in('clinic_id', targetIds)
+            .neq('status', BillingPaymentStatus.VOID)
+            .limit(10000);
+
+        if (startDate && process.env.LOCAL_IMPORT_SANDBOX !== 'true') {
+            billsQuery = billsQuery.gte('bill_date', startDate);
+        }
+        if (endDateInclusive && process.env.LOCAL_IMPORT_SANDBOX !== 'true') {
+            billsQuery = billsQuery.lte('bill_date', endDateInclusive);
+        } else if (endDateExclusive && process.env.LOCAL_IMPORT_SANDBOX !== 'true') {
+            billsQuery = billsQuery.lt('bill_date', endDateExclusive);
+        }
+
+        // 2. Load payments/refunds in date range
+        let paymentsQuery = client
+            .from('billing_payments')
+            .select('id, clinic_id, billing_id, entry_type, amount, payment_mode, paid_date')
+            .in('clinic_id', targetIds)
+            .limit(20000);
+
+        if (startDate) {
+            paymentsQuery = paymentsQuery.gte('paid_date', startDate);
+        }
+        if (endDateInclusive) {
+            paymentsQuery = paymentsQuery.lte('paid_date', endDateInclusive);
+        } else if (endDateExclusive) {
+            paymentsQuery = paymentsQuery.lt('paid_date', endDateExclusive);
+        }
+
+        const [billsRes, paymentsRes] = await Promise.all([billsQuery, paymentsQuery]);
+        if (billsRes.error) {
+            this.logger.warn(`getRevenueSummary bills query failed: ${billsRes.error.message}`);
+        }
+        if (paymentsRes.error) {
+            this.logger.warn(`getRevenueSummary payments query failed: ${paymentsRes.error.message}`);
+        }
+
+        const bills = (billsRes.data || []).filter((b: any) => {
+            if (b.status === BillingPaymentStatus.VOID) return false;
+            const d = b.bill_date ? String(b.bill_date).slice(0, 10) : (b.created_at ? String(b.created_at).slice(0, 10) : '');
+            if (startDate && d && d < startDate) return false;
+            if (endDateInclusive && d && d > endDateInclusive) return false;
+            if (!endDateInclusive && endDateExclusive && d && d >= endDateExclusive) return false;
+            return true;
+        });
+
+        const payments = paymentsRes.data || [];
+
+        // Map billing_id -> doctor_id (include cross-month parent bills for accurate doctor attribution!)
+        const billDoctorMap = new Map<string, string | null>();
+        for (const b of bills) {
+            billDoctorMap.set(b.id, b.doctor_id || null);
+        }
+        const missingBillIds = Array.from(
+            new Set(payments.map((p: any) => p.billing_id).filter((id: string) => id && !billDoctorMap.has(id))),
+        );
+        for (let i = 0; i < missingBillIds.length; i += 200) {
+            const slice = missingBillIds.slice(i, i + 200);
+            const { data: parentBills } = await client
+                .from('billing_ledger')
+                .select('id, doctor_id')
+                .in('id', slice);
+            for (const pb of parentBills || []) {
+                billDoctorMap.set(pb.id, pb.doctor_id || null);
+            }
+        }
+
+        // Optional doctor filter
+        const doctorFilter = filters.doctor_id && filters.doctor_id !== 'all' ? filters.doctor_id : null;
+        const matchesDoctor = (docId: string | null) => {
+            if (!doctorFilter) return true;
+            if (doctorFilter === 'unassigned') return !docId;
+            return docId === doctorFilter;
+        };
+
+        const filteredBills = bills.filter((b: any) => matchesDoctor(b.doctor_id || null));
+        const filteredPayments = payments.filter((p: any) => matchesDoctor(billDoctorMap.get(p.billing_id) ?? null));
+
+        const allDoctorIds = Array.from(
+            new Set([
+                ...filteredBills.map((b: any) => b.doctor_id).filter(Boolean),
+                ...filteredPayments.map((p: any) => billDoctorMap.get(p.billing_id)).filter(Boolean),
+            ] as string[]),
+        );
+        const doctorsMap = await this.loadUsersMap(client, allDoctorIds);
+
+        const emptyModes = () => ({ cash: 0, upi: 0, card: 0, insurance: 0, bank_transfer: 0, unspecified: 0 });
+        const dailyMap = new Map<string, {
+            date: string;
+            billed: number;
+            collected: number;
+            refunded: number;
+            net_collected: number;
+            by_mode: { cash: number; upi: number; card: number; insurance: number; bank_transfer: number; unspecified: number };
+            bill_count: number;
+            payment_count: number;
+        }>();
+
+        const doctorStatsMap = new Map<string, {
+            doctor_id: string | null;
+            doctor_name: string;
+            specialization: string | null;
+            billed: number;
+            collected: number;
+            refunded: number;
+            net_collected: number;
+            due: number;
+            bill_count: number;
+            pending_count: number;
+            payment_count: number;
+        }>();
+
+        const ensureDaily = (date: string) => {
+            let entry = dailyMap.get(date);
+            if (!entry) {
+                entry = {
+                    date,
+                    billed: 0,
+                    collected: 0,
+                    refunded: 0,
+                    net_collected: 0,
+                    by_mode: emptyModes(),
+                    bill_count: 0,
+                    payment_count: 0,
+                };
+                dailyMap.set(date, entry);
+            }
+            return entry;
+        };
+
+        const ensureDoctor = (docId: string | null) => {
+            const key = docId || 'unassigned';
+            let entry = doctorStatsMap.get(key);
+            if (!entry) {
+                const info = docId ? doctorsMap.get(docId) : null;
+                entry = {
+                    doctor_id: docId,
+                    doctor_name: info?.name || (docId ? 'Unknown Doctor' : 'Unassigned / General'),
+                    specialization: info?.specialization || null,
+                    billed: 0,
+                    collected: 0,
+                    refunded: 0,
+                    net_collected: 0,
+                    due: 0,
+                    bill_count: 0,
+                    pending_count: 0,
+                    payment_count: 0,
+                };
+                doctorStatsMap.set(key, entry);
+            }
+            return entry;
+        };
+
+        const round2 = (n: number) => Math.round(n * 100) / 100;
+
+        let totalBilled = 0;
+        let totalDue = 0;
+        let pendingCount = 0;
+
+        for (const b of filteredBills) {
+            const date = b.bill_date
+                ? String(b.bill_date).slice(0, 10)
+                : (b.created_at ? String(b.created_at).slice(0, 10) : 'Unknown');
+            const amt = Number(b.line_total || 0);
+            const due = this.computeBalanceDue(b);
+
+            totalBilled += amt;
+            totalDue += due;
+            if (b.status === BillingPaymentStatus.UNPAID || b.status === BillingPaymentStatus.PARTIAL) {
+                pendingCount += 1;
+            }
+
+            const dEntry = ensureDaily(date);
+            dEntry.billed = round2(dEntry.billed + amt);
+            dEntry.bill_count += 1;
+
+            const docEntry = ensureDoctor(b.doctor_id || null);
+            docEntry.billed = round2(docEntry.billed + amt);
+            docEntry.due = round2(docEntry.due + due);
+            docEntry.bill_count += 1;
+            if (b.status === BillingPaymentStatus.UNPAID || b.status === BillingPaymentStatus.PARTIAL) {
+                docEntry.pending_count += 1;
+            }
+        }
+
+        let totalCollected = 0;
+        let totalRefunded = 0;
+        let paymentCount = 0;
+
+        for (const p of filteredPayments) {
+            const date = String(p.paid_date || '').slice(0, 10) || 'Unknown';
+            const amt = Number(p.amount || 0);
+            const isRefund = p.entry_type === BillingPaymentEntryType.REFUND;
+            const modeKey = (['cash', 'upi', 'card', 'insurance', 'bank_transfer'].includes(p.payment_mode)
+                ? p.payment_mode
+                : 'unspecified') as keyof ReturnType<typeof emptyModes>;
+            const docId = billDoctorMap.get(p.billing_id) ?? null;
+
+            const dEntry = ensureDaily(date);
+            const docEntry = ensureDoctor(docId);
+
+            if (isRefund) {
+                totalRefunded += amt;
+                dEntry.refunded = round2(dEntry.refunded + amt);
+                dEntry.net_collected = round2(dEntry.collected - dEntry.refunded);
+                docEntry.refunded = round2(docEntry.refunded + amt);
+                docEntry.net_collected = round2(docEntry.collected - docEntry.refunded);
+            } else {
+                totalCollected += amt;
+                paymentCount += 1;
+                dEntry.collected = round2(dEntry.collected + amt);
+                dEntry.net_collected = round2(dEntry.collected - dEntry.refunded);
+                dEntry.by_mode[modeKey] = round2(dEntry.by_mode[modeKey] + amt);
+                dEntry.payment_count += 1;
+
+                docEntry.collected = round2(docEntry.collected + amt);
+                docEntry.net_collected = round2(docEntry.collected - docEntry.refunded);
+                docEntry.payment_count += 1;
+            }
+        }
+
+        const daily = Array.from(dailyMap.values()).sort((a, b) => b.date.localeCompare(a.date));
+        const by_doctor = Array.from(doctorStatsMap.values()).sort((a, b) => {
+            if (b.billed !== a.billed) return b.billed - a.billed;
+            return b.net_collected - a.net_collected;
+        });
+
+        return {
+            success: true,
+            data: {
+                totals: {
+                    billed: round2(totalBilled),
+                    collected: round2(totalCollected),
+                    refunded: round2(totalRefunded),
+                    net_collected: round2(totalCollected - totalRefunded),
+                    due: round2(totalDue),
+                    bill_count: filteredBills.length,
+                    payment_count: paymentCount,
+                    pending_count: pendingCount,
+                },
+                daily,
+                by_doctor,
+            },
+        };
     }
 
     async getCatalog(
@@ -1077,6 +1808,47 @@ export class BillingService {
                         resolved_patient_id: meta.payload.patient_id,
                         resolved_by: actor,
                     });
+                }
+            }
+
+            if (process.env.LOCAL_IMPORT_SANDBOX !== 'true' && (savedRows || []).length > 0) {
+                try {
+                    const paymentRows = await Promise.all(
+                        (savedRows || []).map(async (sr: any, j: number) => {
+                            const meta = slice[j];
+                            const amt = Number(meta.payload.paid_amount || 0);
+                            if (amt <= 0) return null;
+                            const rcp = await this.allocateReceiptNumber(
+                                client,
+                                meta.payload.clinic_id,
+                                meta.billDate,
+                                meta.sourceRow.resolvedBranchCode,
+                            );
+                            const mode = ['cash', 'upi', 'card', 'insurance', 'bank_transfer'].includes(meta.payload.payment_mode)
+                                ? meta.payload.payment_mode
+                                : 'cash';
+                            return {
+                                clinic_id: meta.payload.clinic_id,
+                                billing_id: sr.id,
+                                receipt_number: rcp,
+                                entry_type: BillingPaymentEntryType.PAYMENT,
+                                amount: amt,
+                                payment_mode: mode,
+                                paid_date: meta.billDate,
+                                paid_at: new Date().toISOString(),
+                                collected_by: actor && this.utils.isUuid(actor) ? actor : null,
+                                source: 'manual',
+                                notes: 'Excel bulk import',
+                            };
+                        }),
+                    );
+                    const validPayments = paymentRows.filter((row): row is NonNullable<typeof row> => row !== null);
+                    if (validPayments.length > 0) {
+                        const { error: payErr } = await client.from('billing_payments').insert(validPayments);
+                        if (payErr) this.logger.warn(`Excel import billing_payments insert warning: ${payErr.message}`);
+                    }
+                } catch (payEx: any) {
+                    this.logger.warn(`Excel import billing_payments skipped: ${payEx?.message}`);
                 }
             }
         }

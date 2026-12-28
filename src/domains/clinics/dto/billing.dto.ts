@@ -16,6 +16,11 @@ export enum BillingPaymentMode {
     BANK_TRANSFER = 'bank_transfer',
 }
 
+export enum BillingPaymentEntryType {
+    PAYMENT = 'payment',
+    REFUND = 'refund',
+}
+
 export class BillingLedgerRowDto {
     @IsOptional()
     @IsString()
@@ -32,6 +37,10 @@ export class BillingLedgerRowDto {
     @IsOptional()
     @IsString()
     patient_id?: string;
+
+    @IsOptional()
+    @IsString()
+    doctor_id?: string | null;
 
     @IsString()
     patient_name: string;
@@ -113,8 +122,26 @@ export class RecordBillingPaymentDto {
     mode: BillingPaymentMode;
 
     @IsOptional()
+    @IsEnum(BillingPaymentEntryType)
+    entry_type?: BillingPaymentEntryType;
+
+    @IsOptional()
+    @IsString()
+    paid_date?: string;
+
+    @IsOptional()
     @IsString()
     reference_no?: string;
+
+    @IsOptional()
+    @IsString()
+    notes?: string;
+}
+
+export class AssignBillingDoctorDto {
+    @IsOptional()
+    @IsString()
+    doctor_id?: string | null;
 }
 
 export class UpsertServiceCatalogItemDto {

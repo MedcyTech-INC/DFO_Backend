@@ -69,11 +69,19 @@ export class SchedulesController {
     @Post(':doctorId')
     async saveDoctorSchedules(
         @Param('doctorId') doctorId: string,
-        @Body() body: { schedules: any[], startDate?: string, endDate?: string }
+        @Body() body: { schedules: any[], startDate?: string, endDate?: string, confirmOverride?: boolean, createFollowUps?: boolean }
     ) {
         const clinicId = TenantContext.getClinicId() || '';
         this.logger.log(`Saving schedules for doctor ${doctorId} in clinic ${clinicId}`);
-        return this.schedulesService.saveSchedules(clinicId, doctorId, body.schedules, body.startDate, body.endDate);
+        return this.schedulesService.saveSchedules(
+            clinicId,
+            doctorId,
+            body.schedules,
+            body.startDate,
+            body.endDate,
+            body.confirmOverride,
+            body.createFollowUps,
+        );
     }
 }
 
