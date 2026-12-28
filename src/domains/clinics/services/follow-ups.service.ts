@@ -21,18 +21,33 @@ export class FollowUpsService {
 
     async createFollowUp(clinicId: string, payload: CreateFollowUpDto) {
         try {
-            const { data, error } = await this.supabaseService.getClient()
+            const supabase = this.supabaseService.getClient();
+            const row = {
+                clinic_id: clinicId,
+                patient_id: payload.patient_id,
+                doctor_id: payload.doctor_id || null,
+                follow_up_date: payload.follow_up_date,
+                reason: payload.reason,
+                status: 'Pending'
+            };
+
+            let { data, error } = await supabase
                 .from('opdesk_follow_ups')
-                .insert([{
-                    clinic_id: clinicId,
-                    patient_id: payload.patient_id,
-                    doctor_id: payload.doctor_id,
-                    follow_up_date: payload.follow_up_date,
-                    reason: payload.reason,
-                    status: 'Pending'
-                }])
+                .insert([row])
                 .select()
                 .single();
+
+            // Fallback if legacy follow_ups_doctor_id_fkey rejects opdesk_sakhi_clinic_users.id
+            if (error && (error.code === '23503' || String(error.message || '').includes('follow_ups_doctor_id_fkey')) && row.doctor_id) {
+                this.logger.warn(`Retrying follow-up insert without doctor_id due to FK constraint: ${error.message}`);
+                const retry = await supabase
+                    .from('opdesk_follow_ups')
+                    .insert([{ ...row, doctor_id: null }])
+                    .select()
+                    .single();
+                data = retry.data;
+                error = retry.error;
+            }
 
             if (error) throw error;
             return { success: true, data };
@@ -73,14 +88,7 @@ export class FollowUpsService {
                 .from('opdesk_follow_ups')
                 .select(`
                     *,
-                    patient:patient_id(name, mobile, uhid),
-                    doctor:doctor_id(
-                        role,
-                        sakhi_clinic_users:opdesk_sakhi_clinic_users(
-                            first_name,
-                            last_name
-                        )
-                    )
+                    patient:patient_id(name, mobile, uhid)
                 `)
                 .order('follow_up_date', { ascending: true });
 
@@ -103,6 +111,22 @@ export class FollowUpsService {
             const { data, error } = await query;
             if (error) throw error;
 
+            const doctorIds = Array.from(new Set((data || []).map((f: any) => f.doctor_id).filter(Boolean)));
+            const doctorMap = new Map<string, { id: string; name: string; role?: string }>();
+            if (doctorIds.length > 0) {
+                const { data: docs } = await supabase
+                    .from('opdesk_sakhi_clinic_users')
+                    .select('id, first_name, last_name, role')
+                    .in('id', doctorIds);
+                for (const d of docs || []) {
+                    doctorMap.set(d.id, {
+                        id: d.id,
+                        role: d.role,
+                        name: [d.first_name, d.last_name].filter(Boolean).join(' ') || 'Unknown Doctor',
+                    });
+                }
+            }
+
             const mappedData = data.map((f: any) => ({
                 ...f,
                 branch_code: branchMap[f.clinic_id]?.branch_code || null,
@@ -112,12 +136,7 @@ export class FollowUpsService {
                     fullname: f.patient.name || 'Unknown Patient',
                     phone: f.patient.mobile || ''
                 } : null,
-                doctor: f.doctor ? {
-                    ...f.doctor,
-                    name: f.doctor.sakhi_clinic_users?.name || 
-                          [f.doctor.sakhi_clinic_users?.first_name, f.doctor.sakhi_clinic_users?.last_name].filter(Boolean).join(' ') || 
-                          'Unknown Doctor'
-                } : null
+                doctor: f.doctor_id ? (doctorMap.get(f.doctor_id) || null) : null
             }));
 
             return { success: true, data: mappedData };

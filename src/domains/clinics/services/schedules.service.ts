@@ -34,7 +34,15 @@ export class SchedulesService {
         return data || [];
     }
 
-    async saveSchedules(clinicId: string, doctorId: string, schedules: any[], startDate?: string, endDate?: string): Promise<any[]> {
+    async saveSchedules(
+        clinicId: string,
+        doctorId: string,
+        schedules: any[],
+        startDate?: string,
+        endDate?: string,
+        confirmOverride?: boolean,
+        createFollowUps?: boolean,
+    ): Promise<any> {
         const supabase = this.supabaseService.getClient();
 
         // Auto-resolve real clinic_id if context was empty
@@ -78,6 +86,45 @@ export class SchedulesService {
                     );
                 }
             }
+        }
+
+        // 0b. Check for active booked appointments that fall outside the new shift hours
+        const now = new Date();
+        const rangeStart = startDate || this.formatLocalDate(now);
+        const rangeEnd = endDate || this.formatLocalDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30));
+
+        let apptQuery = supabase
+            .from('opdesk_sakhi_clinic_appointments')
+            .select('id, patient_id, appointment_date, start_time, end_time, status, patient_name_snapshot, patient_phone_snapshot')
+            .eq('doctor_id', doctorId)
+            .in('status', ['Scheduled', 'Arrived', 'Checked-In'])
+            .gte('appointment_date', rangeStart)
+            .lte('appointment_date', rangeEnd);
+
+        if (resolvedClinicId && resolvedClinicId.trim() !== '') {
+            apptQuery = apptQuery.eq('clinic_id', resolvedClinicId);
+        }
+
+        const { data: activeAppts } = await apptQuery;
+        const impactedAppointments = (activeAppts || []).filter((appt: any) => {
+            if (!appt.appointment_date || !appt.start_time) return false;
+            const [y, m, d] = String(appt.appointment_date).split('-').map(Number);
+            const dow = new Date(y, (m || 1) - 1, d || 1).getDay();
+            const apptStart = String(appt.start_time).slice(0, 5);
+            const dayNewShifts = (schedules || []).filter((s: any) => Number(s.day_of_week) === dow);
+            const fitsNewShift = dayNewShifts.some((s: any) => {
+                const sStart = String(s.start_time).slice(0, 5);
+                const sEnd = String(s.end_time).slice(0, 5);
+                return apptStart >= sStart && apptStart < sEnd;
+            });
+            return !fitsNewShift;
+        });
+
+        if (impactedAppointments.length > 0 && !confirmOverride) {
+            return {
+                requiresConfirmation: true,
+                impactedAppointments,
+            };
         }
 
         // 1. Delete existing template schedules for this doctor
@@ -124,6 +171,26 @@ export class SchedulesService {
             
             // 3. Synchronously generate availability slots so they are immediately available
             await this.generateAvailabilitySlots(resolvedClinicId, doctorId, data, startDate, endDate);
+
+            // 4. Add impacted patients to Follow-Ups Queue if confirmed
+            if (impactedAppointments.length > 0 && confirmOverride && createFollowUps !== false) {
+                const followUpRows = impactedAppointments
+                    .filter((a: any) => a.patient_id)
+                    .map((a: any) => ({
+                        clinic_id: resolvedClinicId,
+                        patient_id: a.patient_id,
+                        doctor_id: doctorId,
+                        follow_up_date: a.appointment_date,
+                        reason: `Doctor shift changed (booked at ${String(a.start_time).slice(0, 5)}) — call to reschedule`,
+                        status: 'Pending',
+                    }));
+                if (followUpRows.length > 0) {
+                    const { error: fuErr } = await supabase.from('opdesk_follow_ups').insert(followUpRows);
+                    if (fuErr) {
+                        this.logger.warn(`Failed to create shift-change follow-ups: ${fuErr.message}`);
+                    }
+                }
+            }
 
             return data || [];
         }
@@ -241,18 +308,49 @@ export class SchedulesService {
         }
 
         if (slotsToInsert.length > 0) {
-            const batchSize = 100;
-            for (let i = 0; i < slotsToInsert.length; i += batchSize) {
-                const batch = slotsToInsert.slice(i, i + batchSize);
-                const { error: upsertErr } = await supabase
-                    .from('opdesk_sakhi_clinic_availability_slots')
-                    .upsert(batch, { onConflict: 'doctor_id, slot_date, start_time', ignoreDuplicates: true });
-                
-                if (upsertErr) {
-                    this.logger.error(`Error upserting slots batch: ${upsertErr.message}`);
+            // Fetch any remaining (booked) slots in range so we don't duplicate or overlap them
+            const { data: existingSlots } = await supabase
+                .from('opdesk_sakhi_clinic_availability_slots')
+                .select('slot_date, start_time, end_time')
+                .eq('doctor_id', doctorId)
+                .gte('slot_date', dateStrStart)
+                .lte('slot_date', dateStrEnd);
+
+            const existingByDate = new Map<string, Array<{ start: string; end: string }>>();
+            for (const s of existingSlots || []) {
+                const list = existingByDate.get(s.slot_date) || [];
+                list.push({
+                    start: String(s.start_time).slice(0, 5),
+                    end: String(s.end_time).slice(0, 5),
+                });
+                existingByDate.set(s.slot_date, list);
+            }
+
+            const dedupedSlots: any[] = [];
+            for (const slot of slotsToInsert) {
+                const list = existingByDate.get(slot.slot_date) || [];
+                const sStart = String(slot.start_time).slice(0, 5);
+                const sEnd = String(slot.end_time).slice(0, 5);
+                const overlaps = list.some((ex) => sStart < ex.end && sEnd > ex.start);
+                if (!overlaps) {
+                    list.push({ start: sStart, end: sEnd });
+                    existingByDate.set(slot.slot_date, list);
+                    dedupedSlots.push(slot);
                 }
             }
-            this.logger.log(`Successfully generated ${slotsToInsert.length} slots for doctor ${doctorId}`);
+
+            const batchSize = 100;
+            for (let i = 0; i < dedupedSlots.length; i += batchSize) {
+                const batch = dedupedSlots.slice(i, i + batchSize);
+                const { error: insertErr } = await supabase
+                    .from('opdesk_sakhi_clinic_availability_slots')
+                    .insert(batch);
+
+                if (insertErr) {
+                    this.logger.error(`Error inserting slots batch: ${insertErr.message}`);
+                }
+            }
+            this.logger.log(`Successfully generated ${dedupedSlots.length} slots for doctor ${doctorId}`);
         }
     }
 
