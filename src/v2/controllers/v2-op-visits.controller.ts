@@ -50,6 +50,158 @@ export class V2OpVisitsController {
         return { success: true, data: rows, total: rows.length };
     }
 
+    @Get('doctors')
+    async listAvailableDoctors(
+        @Req() req: any,
+        @Query('search') search?: string,
+    ) {
+        const supabase = this.supabaseService.getClient();
+        const { clinicIds } = await resolveClinicScope(supabase, req.v2User);
+        if (clinicIds.length === 0) return { success: true, data: [] };
+
+        const { data: doctors, error } = await supabase
+            .from('opdesk_sakhi_clinic_users')
+            .select('id, first_name, last_name, email, specialization, clinic_id, is_active')
+            .in('clinic_id', clinicIds)
+            .ilike('role', '%doctor%')
+            .order('first_name', { ascending: true });
+
+        if (error) throw new HttpException({ success: false, error: error.message }, HttpStatus.BAD_REQUEST);
+
+        const q = (search || '').trim().toLowerCase();
+        const results = (doctors || [])
+            .filter((d: any) => d.is_active !== false)
+            .map((d: any) => ({
+                id: d.id,
+                name: [d.first_name, d.last_name].filter(Boolean).join(' ').trim() || d.email || '',
+                specialization: d.specialization || '',
+            }))
+            .filter((d: any) => {
+                if (!d.name) return false;
+                if (!q) return true;
+                return (
+                    d.name.toLowerCase().includes(q) ||
+                    d.specialization.toLowerCase().includes(q)
+                );
+            });
+
+        return { success: true, data: results };
+    }
+
+    @Get('patients')
+    async searchPatients(
+        @Req() req: any,
+        @Query('search') search?: string,
+        @Query('limit') limitStr = '20',
+    ) {
+        const supabase = this.supabaseService.getClient();
+        const { clinicIds } = await resolveClinicScope(supabase, req.v2User);
+        if (clinicIds.length === 0) return { success: true, data: [] };
+
+        const limit = Math.min(50, Math.max(1, Number(limitStr) || 20));
+        let query = supabase
+            .from('opdesk_sakhi_clinic_patients')
+            .select('id, uhid, name, mobile, assigned_doctor_id')
+            .in('clinic_id', clinicIds);
+
+        const safeSearch = (search || '')
+            .trim()
+            .replace(/[(),%]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+
+        if (safeSearch) {
+            query = query
+                .or(`name.ilike.%${safeSearch}%,mobile.ilike.%${safeSearch}%,uhid.ilike.%${safeSearch}%`)
+                .order('name', { ascending: true });
+        } else {
+            query = query.order('created_at', { ascending: false });
+        }
+
+        const { data: patients, error } = await query.limit(limit);
+        if (error) throw new HttpException({ success: false, error: error.message }, HttpStatus.BAD_REQUEST);
+
+        const list = patients || [];
+        if (list.length === 0) return { success: true, data: [] };
+
+        const unresolvedPatientIds = list
+            .filter((p: any) => !isUuid(p.assigned_doctor_id))
+            .map((p: any) => p.id)
+            .filter((pid: any) => isUuid(pid));
+
+        const latestApptDoctorByPatient = new Map<string, { doctor_id: string | null; doctor_name: string }>();
+        if (unresolvedPatientIds.length > 0) {
+            const { data: appts } = await supabase
+                .from('opdesk_sakhi_clinic_appointments')
+                .select('patient_id, doctor_id, doctor_name_snapshot, appointment_date, start_time')
+                .in('clinic_id', clinicIds)
+                .in('patient_id', unresolvedPatientIds)
+                .order('appointment_date', { ascending: false })
+                .order('start_time', { ascending: false });
+
+            for (const a of appts || []) {
+                if (!a.patient_id || latestApptDoctorByPatient.has(a.patient_id)) continue;
+                const docName = cleanText(a.doctor_name_snapshot) || '';
+                const docId = isUuid(a.doctor_id) ? a.doctor_id : null;
+                if (docName || docId) {
+                    latestApptDoctorByPatient.set(a.patient_id, { doctor_id: docId, doctor_name: docName });
+                }
+            }
+        }
+
+        const doctorIdsToFetch = new Set<string>();
+        for (const p of list) {
+            if (isUuid(p.assigned_doctor_id)) {
+                doctorIdsToFetch.add(p.assigned_doctor_id);
+            } else {
+                const apptDoc = latestApptDoctorByPatient.get(p.id);
+                if (apptDoc?.doctor_id && !apptDoc.doctor_name) {
+                    doctorIdsToFetch.add(apptDoc.doctor_id);
+                }
+            }
+        }
+
+        const doctorNameById = new Map<string, string>();
+        if (doctorIdsToFetch.size > 0) {
+            const { data: doctors } = await supabase
+                .from('opdesk_sakhi_clinic_users')
+                .select('id, first_name, last_name, email')
+                .in('id', Array.from(doctorIdsToFetch));
+
+            for (const d of doctors || []) {
+                const fullName = [d.first_name, d.last_name].filter(Boolean).join(' ').trim() || d.email || '';
+                if (fullName) doctorNameById.set(d.id, fullName);
+            }
+        }
+
+        const results = list.map((p: any) => {
+            let doctor_id: string | null = null;
+            let doctor_name = '';
+
+            if (isUuid(p.assigned_doctor_id)) {
+                doctor_id = p.assigned_doctor_id;
+                doctor_name = doctorNameById.get(p.assigned_doctor_id) || '';
+            } else {
+                const apptDoc = latestApptDoctorByPatient.get(p.id);
+                if (apptDoc) {
+                    doctor_id = apptDoc.doctor_id;
+                    doctor_name = apptDoc.doctor_name || (apptDoc.doctor_id ? doctorNameById.get(apptDoc.doctor_id) || '' : '');
+                }
+            }
+
+            return {
+                id: p.id,
+                uhid: p.uhid || '',
+                name: p.name || '',
+                mobile: p.mobile || '',
+                doctor_id,
+                doctor_name,
+            };
+        });
+
+        return { success: true, data: results };
+    }
+
     @Post()
     async create(@Req() req: any, @Body() body: any) {
         const supabase = this.supabaseService.getClient();
@@ -98,6 +250,12 @@ export class V2OpVisitsController {
         if (body.start_time !== undefined) {
             const st = cleanText(body.start_time);
             patch.start_time = st && st.length === 5 ? `${st}:00` : st;
+        }
+        if (body.patient_id !== undefined) {
+            patch.patient_id = body.patient_id === null || body.patient_id === '' ? null : isUuid(body.patient_id) ? body.patient_id : null;
+        }
+        if (body.doctor_id !== undefined) {
+            patch.doctor_id = body.doctor_id === null || body.doctor_id === '' ? null : isUuid(body.doctor_id) ? body.doctor_id : null;
         }
         if (body.patient_name !== undefined) patch.patient_name_snapshot = cleanText(body.patient_name);
         if (body.patient_phone !== undefined) patch.patient_phone_snapshot = cleanText(body.patient_phone);
