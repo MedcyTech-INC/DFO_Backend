@@ -103,6 +103,10 @@ export class JanmasethuRbacService {
     }
 
     canViewPII(user: JanmasethuUserContext): boolean {
+        const normalizedRole = (user.role || '').toString().trim().toUpperCase().replace(/[\s-]+/g, '_');
+        if (['ADMIN', 'ORG_ADMIN', 'CLINIC_ADMIN', 'SUPER_ADMIN', 'FRONT_DESK', 'RECEPTIONIST'].includes(normalizedRole)) {
+            return true;
+        }
         return this.hasPermission(user.role, JanmasethuPermission.VIEW_PII);
     }
 }
