@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, HttpException, HttpStatus, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { V2AuthGuard } from '../v2-auth.guard';
 import { V2SupabaseService } from '../v2-supabase.service';
-import { cleanDate, cleanNumber, cleanText, computeImportHash, isUuid, resolveClinicScope } from '../v2-excel.helper';
+import { cleanDate, cleanNumber, cleanText, computeImportHash, isUuid, parsePagination, resolveClinicScope } from '../v2-excel.helper';
 
 @Controller('api/v2/expenses')
 @UseGuards(V2AuthGuard)
@@ -9,28 +9,41 @@ export class V2ExpensesController {
     constructor(private readonly supabaseService: V2SupabaseService) {}
 
     @Get()
-    async list(@Req() req: any, @Query('limit') limitStr = '500', @Query('search') search?: string) {
+    async list(
+        @Req() req: any,
+        @Query('page') pageStr = '1',
+        @Query('limit') limitStr = '100',
+        @Query('search') search?: string,
+    ) {
         const supabase = this.supabaseService.getClient();
         const { clinicIds } = await resolveClinicScope(supabase, req.v2User);
-        if (clinicIds.length === 0) return { success: true, data: [], total: 0 };
+        if (clinicIds.length === 0) return { success: true, data: [], total: 0, page: 1, limit: 100, totalPages: 1 };
 
-        const limit = Math.min(2000, Math.max(1, Number(limitStr) || 500));
+        const { page, limit, from, to } = parsePagination(pageStr, limitStr, 100);
         let query = supabase
             .from('opdesk_expenses')
-            .select('*')
+            .select('*', { count: 'exact' })
             .in('clinic_id', clinicIds)
             .order('expense_date', { ascending: false })
-            .order('created_at', { ascending: false })
-            .limit(limit);
+            .order('created_at', { ascending: false });
 
         if (search?.trim()) {
             const s = search.trim();
             query = query.or(`vendor_name.ilike.%${s}%,fee_type.ilike.%${s}%,notes.ilike.%${s}%`);
         }
 
-        const { data, error } = await query;
+        const { data, count, error } = await query.range(from, to);
         if (error) throw new HttpException({ success: false, error: error.message }, HttpStatus.BAD_REQUEST);
-        return { success: true, data: data || [], total: (data || []).length };
+        const rows = data || [];
+        const total = count ?? rows.length;
+        return {
+            success: true,
+            data: rows,
+            total,
+            page,
+            limit,
+            totalPages: Math.max(1, Math.ceil(total / limit)),
+        };
     }
 
     @Get('vendors')

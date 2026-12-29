@@ -8,6 +8,7 @@ import { V2TreatmentsController } from './controllers/v2-treatments.controller';
 import { V2OpVisitsController } from './controllers/v2-op-visits.controller';
 import { V2BillingController } from './controllers/v2-billing.controller';
 import { V2ExpensesController } from './controllers/v2-expenses.controller';
+import { V2DashboardController } from './controllers/v2-dashboard.controller';
 
 @Module({
     controllers: [
@@ -18,6 +19,7 @@ import { V2ExpensesController } from './controllers/v2-expenses.controller';
         V2OpVisitsController,
         V2BillingController,
         V2ExpensesController,
+        V2DashboardController,
     ],
     providers: [
         V2SupabaseService,

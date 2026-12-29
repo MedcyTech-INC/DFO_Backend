@@ -36,6 +36,14 @@ export function computeImportHash(prefix: string, parts: Array<string | number |
     return createHash('sha256').update(raw).digest('hex');
 }
 
+export function parsePagination(pageStr?: string, limitStr?: string, defaultLimit = 100) {
+    const page = Math.max(1, Number(pageStr) || 1);
+    const limit = Math.min(5000, Math.max(1, Number(limitStr) || defaultLimit));
+    const from = (page - 1) * limit;
+    const to = from + limit - 1;
+    return { page, limit, from, to };
+}
+
 export async function resolveClinicScope(
     supabase: SupabaseClient,
     user: V2UserContext,

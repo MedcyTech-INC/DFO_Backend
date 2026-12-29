@@ -8,6 +8,21 @@ import { cleanNumber, cleanText, isUuid, resolveClinicScope } from '../v2-excel.
 export class V2TreatmentsController {
     constructor(private readonly supabaseService: V2SupabaseService) {}
 
+    private validateNumericField(raw: any, label: string, min: number, max?: number, fallback = 0): number {
+        if (raw === undefined || raw === null || raw === '') return fallback;
+        const num = Number(raw);
+        if (!Number.isFinite(num)) {
+            throw new HttpException({ success: false, error: `${label} must be a valid number.` }, HttpStatus.BAD_REQUEST);
+        }
+        if (num < min) {
+            throw new HttpException({ success: false, error: `${label} cannot be less than ${min}.` }, HttpStatus.BAD_REQUEST);
+        }
+        if (max !== undefined && num > max) {
+            throw new HttpException({ success: false, error: `${label} cannot exceed ${max}.` }, HttpStatus.BAD_REQUEST);
+        }
+        return num;
+    }
+
     @Get()
     async list(@Req() req: any, @Query('search') search?: string) {
         const supabase = this.supabaseService.getClient();
@@ -40,14 +55,18 @@ export class V2TreatmentsController {
         const serviceName = cleanText(body?.service_name);
         if (!serviceName) throw new HttpException({ success: false, error: 'service_name is required' }, HttpStatus.BAD_REQUEST);
 
+        const serviceCost = this.validateNumericField(body?.service_cost, 'Cost (INR)', 0, undefined, 0);
+        const maxDiscountPct = this.validateNumericField(body?.max_discount_pct, 'Max Disc %', 0, 100, 15);
+        const taxPct = this.validateNumericField(body?.tax_pct, 'Tax %', 0, 100, 0);
+
         const payload = {
             organization_id: organizationId,
             item_kind: cleanText(body?.item_kind) || 'service',
             service_type: cleanText(body?.service_type) || 'General',
             service_name: serviceName,
-            service_cost: cleanNumber(body?.service_cost, 0),
-            max_discount_pct: Math.min(100, Math.max(0, cleanNumber(body?.max_discount_pct, 15))),
-            tax_pct: Math.max(0, cleanNumber(body?.tax_pct, 0)),
+            service_cost: serviceCost,
+            max_discount_pct: maxDiscountPct,
+            tax_pct: taxPct,
             is_billable: body?.is_billable !== false,
             is_active: body?.is_active !== false,
             updated_at: new Date().toISOString(),
@@ -67,9 +86,9 @@ export class V2TreatmentsController {
         if (body.item_kind !== undefined) patch.item_kind = cleanText(body.item_kind) || 'service';
         if (body.service_type !== undefined) patch.service_type = cleanText(body.service_type) || 'General';
         if (body.service_name !== undefined) patch.service_name = cleanText(body.service_name);
-        if (body.service_cost !== undefined) patch.service_cost = cleanNumber(body.service_cost, 0);
-        if (body.max_discount_pct !== undefined) patch.max_discount_pct = Math.min(100, Math.max(0, cleanNumber(body.max_discount_pct, 15)));
-        if (body.tax_pct !== undefined) patch.tax_pct = Math.max(0, cleanNumber(body.tax_pct, 0));
+        if (body.service_cost !== undefined) patch.service_cost = this.validateNumericField(body.service_cost, 'Cost (INR)', 0, undefined, 0);
+        if (body.max_discount_pct !== undefined) patch.max_discount_pct = this.validateNumericField(body.max_discount_pct, 'Max Disc %', 0, 100, 15);
+        if (body.tax_pct !== undefined) patch.tax_pct = this.validateNumericField(body.tax_pct, 'Tax %', 0, 100, 0);
         if (body.is_billable !== undefined) patch.is_billable = Boolean(body.is_billable);
         if (body.is_active !== undefined) patch.is_active = Boolean(body.is_active);
 

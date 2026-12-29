@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, HttpException, HttpStatus, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { V2AuthGuard } from '../v2-auth.guard';
 import { V2SupabaseService } from '../v2-supabase.service';
-import { cleanDate, cleanNumber, cleanText, computeImportHash, isUuid, resolveClinicScope } from '../v2-excel.helper';
+import { cleanDate, cleanNumber, cleanText, computeImportHash, isUuid, parsePagination, resolveClinicScope } from '../v2-excel.helper';
 
 @Controller('api/v2/billing')
 @UseGuards(V2AuthGuard)
@@ -95,34 +95,46 @@ export class V2BillingController {
     }
 
     @Get()
-    async list(@Req() req: any, @Query('limit') limitStr = '500', @Query('search') search?: string) {
+    async list(
+        @Req() req: any,
+        @Query('page') pageStr = '1',
+        @Query('limit') limitStr = '100',
+        @Query('search') search?: string,
+    ) {
         const supabase = this.supabaseService.getClient();
         const { clinicIds } = await resolveClinicScope(supabase, req.v2User);
-        if (clinicIds.length === 0) return { success: true, data: [], total: 0 };
+        if (clinicIds.length === 0) return { success: true, data: [], total: 0, page: 1, limit: 100, totalPages: 1 };
 
-        const limit = Math.min(2000, Math.max(1, Number(limitStr) || 500));
+        const { page, limit, from, to } = parsePagination(pageStr, limitStr, 100);
         let query = supabase
             .from('billing_ledger')
-            .select('id, clinic_id, bill_date, invoice_number, patient_id, patient_name, service_name, category, quantity, unit_price, discount_pct, tax_pct, line_total, paid_amount, status, payment_mode, notes, import_hash, created_at')
+            .select('id, clinic_id, bill_date, invoice_number, patient_id, patient_name, service_name, category, quantity, unit_price, discount_pct, tax_pct, line_total, paid_amount, status, payment_mode, notes, import_hash, created_at', { count: 'exact' })
             .in('clinic_id', clinicIds)
             .order('bill_date', { ascending: false })
-            .order('created_at', { ascending: false })
-            .limit(limit);
+            .order('created_at', { ascending: false });
 
         if (search?.trim()) {
             const s = search.trim();
             query = query.or(`patient_name.ilike.%${s}%,service_name.ilike.%${s}%,invoice_number.ilike.%${s}%`);
         }
 
-        const { data, error } = await query;
+        const { data, count, error } = await query.range(from, to);
         if (error) throw new HttpException({ success: false, error: error.message }, HttpStatus.BAD_REQUEST);
 
         const rawRows = data || [];
         const billIds = rawRows.map((r: any) => r.id).filter((id: any) => isUuid(id));
         const paymentCounts = await this.loadPaymentCounts(supabase, clinicIds, billIds);
         const rows = rawRows.map((r: any) => this.decorateBillRow(r, paymentCounts.get(r.id) || 0));
+        const total = count ?? rows.length;
 
-        return { success: true, data: rows, total: rows.length };
+        return {
+            success: true,
+            data: rows,
+            total,
+            page,
+            limit,
+            totalPages: Math.max(1, Math.ceil(total / limit)),
+        };
     }
 
     private async generateAtomicInvoice(supabase: any, clinicId: string, billDate: string): Promise<string> {
@@ -141,27 +153,110 @@ export class V2BillingController {
         return Math.round(base * (1 + taxPct / 100) * 100) / 100;
     }
 
+    private validateNumericField(raw: any, label: string, min: number, max?: number, fallback = 0): number {
+        if (raw === undefined || raw === null || raw === '') return fallback;
+        const num = Number(raw);
+        if (!Number.isFinite(num)) {
+            throw new HttpException({ success: false, error: `${label} must be a valid number.` }, HttpStatus.BAD_REQUEST);
+        }
+        if (num < min) {
+            throw new HttpException({ success: false, error: `${label} cannot be less than ${min}.` }, HttpStatus.BAD_REQUEST);
+        }
+        if (max !== undefined && num > max) {
+            throw new HttpException({ success: false, error: `${label} cannot exceed ${max}.` }, HttpStatus.BAD_REQUEST);
+        }
+        return num;
+    }
+
+    private async assertCatalogOverrideAndNotes(
+        supabase: any,
+        organizationId: string | null | undefined,
+        serviceName: string,
+        unitPrice: number,
+        discountPct: number,
+        notes: string | null | undefined,
+    ) {
+        const trimmedName = String(serviceName || '').trim();
+        const trimmedNotes = String(notes || '').trim();
+        const isOther = /^other(\s*\(custom item\))?$/i.test(trimmedName);
+
+        if (isOther) {
+            if (!trimmedNotes) {
+                throw new HttpException(
+                    { success: false, error: 'Remarks / justification notes are required for Other (Custom Item).' },
+                    HttpStatus.BAD_REQUEST,
+                );
+            }
+            return;
+        }
+
+        if (!organizationId || !trimmedName) return;
+
+        const { data: catalogItems } = await supabase
+            .from('opdesk_org_service_catalog')
+            .select('service_name, service_cost, max_discount_pct')
+            .eq('organization_id', organizationId)
+            .eq('is_active', true)
+            .ilike('service_name', trimmedName)
+            .limit(1);
+
+        const match = catalogItems?.[0];
+        if (!match) {
+            if (!trimmedNotes) {
+                throw new HttpException(
+                    { success: false, error: 'Remarks / justification notes are required for custom (non-catalog) billing items.' },
+                    HttpStatus.BAD_REQUEST,
+                );
+            }
+            return;
+        }
+
+        const catalogCost = this.round2(Number(match.service_cost || 0));
+        const maxDisc = Number(match.max_discount_pct ?? 100);
+        const priceOverridden = Math.abs(this.round2(unitPrice) - catalogCost) > 0.01;
+        const discountExceeded = discountPct > maxDisc;
+
+        if ((priceOverridden || discountExceeded) && !trimmedNotes) {
+            throw new HttpException(
+                {
+                    success: false,
+                    error: `Justification notes are required when overriding catalog price (₹${catalogCost}) or max discount (${maxDisc}%).`,
+                },
+                HttpStatus.BAD_REQUEST,
+            );
+        }
+    }
+
     @Post()
     async create(@Req() req: any, @Body() body: any) {
         const supabase = this.supabaseService.getClient();
-        const { clinicId } = await resolveClinicScope(supabase, req.v2User);
+        const { clinicId, organizationId } = await resolveClinicScope(supabase, req.v2User);
         const targetClinicId = isUuid(body?.clinic_id) ? body.clinic_id : clinicId;
         if (!targetClinicId) throw new HttpException({ success: false, error: 'Clinic context missing' }, HttpStatus.BAD_REQUEST);
 
         const billDate = cleanDate(body?.bill_date) || new Date().toISOString().slice(0, 10);
         const invoiceNumber = cleanText(body?.invoice_number) || (await this.generateAtomicInvoice(supabase, targetClinicId, billDate));
-        const qty = Math.max(1, cleanNumber(body?.quantity, 1));
-        const unitPrice = Math.max(0, cleanNumber(body?.unit_price, 0));
-        const discountPct = Math.min(100, Math.max(0, cleanNumber(body?.discount_pct, 0)));
-        const taxPct = Math.max(0, cleanNumber(body?.tax_pct, 0));
-        const lineTotal =
-            body?.line_total !== undefined && body?.line_total !== ''
-                ? this.round2(cleanNumber(body.line_total, 0))
-                : this.computeLineTotal(qty, unitPrice, discountPct, taxPct);
+        const patientName = cleanText(body?.patient_name);
+        if (!patientName) {
+            throw new HttpException({ success: false, error: 'Patient Name is required.' }, HttpStatus.BAD_REQUEST);
+        }
+        const serviceName = cleanText(body?.service_name);
+        if (!serviceName) {
+            throw new HttpException({ success: false, error: 'Service / Item is required.' }, HttpStatus.BAD_REQUEST);
+        }
+        const qty = this.validateNumericField(body?.quantity, 'Qty', 1, undefined, 1);
+        const unitPrice = this.validateNumericField(body?.unit_price, 'Unit Price', 0, undefined, 0);
+        const discountPct = this.validateNumericField(body?.discount_pct, 'Disc %', 0, 100, 0);
+        const taxPct = this.validateNumericField(body?.tax_pct, 'Tax %', 0, 100, 0);
+        const notes = cleanText(body?.notes);
+
+        await this.assertCatalogOverrideAndNotes(supabase, organizationId, serviceName, unitPrice, discountPct, notes);
+
+        const lineTotal = this.computeLineTotal(qty, unitPrice, discountPct, taxPct);
 
         const requestedStatus = (cleanText(body?.status) || '').toLowerCase();
         const hasPaidInput = body?.paid_amount !== undefined && body?.paid_amount !== '' && body?.paid_amount !== null;
-        let paidAmount = hasPaidInput ? Math.max(0, this.round2(cleanNumber(body.paid_amount, 0))) : 0;
+        let paidAmount = hasPaidInput ? this.round2(this.validateNumericField(body.paid_amount, 'Paid', 0, undefined, 0)) : 0;
 
         let status: string;
         if (requestedStatus === 'void') {
@@ -187,8 +282,8 @@ export class V2BillingController {
             bill_date: billDate,
             invoice_number: invoiceNumber,
             patient_id: isUuid(body?.patient_id) ? body.patient_id : null,
-            patient_name: cleanText(body?.patient_name) || 'Walk-in Patient',
-            service_name: cleanText(body?.service_name) || 'Consultation',
+            patient_name: patientName,
+            service_name: serviceName,
             category: cleanText(body?.category) || 'General',
             quantity: qty,
             unit_price: unitPrice,
@@ -198,7 +293,7 @@ export class V2BillingController {
             paid_amount: paidAmount,
             status,
             payment_mode: paidAmount > 0 ? normalizedMode || 'cash' : normalizedMode,
-            notes: cleanText(body?.notes),
+            notes,
             updated_at: new Date().toISOString(),
         };
 
@@ -430,7 +525,7 @@ export class V2BillingController {
     async update(@Req() req: any, @Param('id') id: string, @Body() body: any) {
         if (!isUuid(id)) throw new HttpException({ success: false, error: 'Invalid bill id' }, HttpStatus.BAD_REQUEST);
         const supabase = this.supabaseService.getClient();
-        const { clinicIds } = await resolveClinicScope(supabase, req.v2User);
+        const { clinicIds, organizationId } = await resolveClinicScope(supabase, req.v2User);
 
         const { data: existing, error: fetchErr } = await supabase
             .from('billing_ledger')
@@ -450,10 +545,10 @@ export class V2BillingController {
         if (body.patient_name !== undefined) patch.patient_name = cleanText(body.patient_name);
         if (body.service_name !== undefined) patch.service_name = cleanText(body.service_name);
         if (body.category !== undefined) patch.category = cleanText(body.category);
-        if (body.quantity !== undefined) patch.quantity = Math.max(1, cleanNumber(body.quantity, 1));
-        if (body.unit_price !== undefined) patch.unit_price = Math.max(0, cleanNumber(body.unit_price, 0));
-        if (body.discount_pct !== undefined) patch.discount_pct = Math.min(100, Math.max(0, cleanNumber(body.discount_pct, 0)));
-        if (body.tax_pct !== undefined) patch.tax_pct = Math.max(0, cleanNumber(body.tax_pct, 0));
+        if (body.quantity !== undefined) patch.quantity = this.validateNumericField(body.quantity, 'Qty', 1, undefined, 1);
+        if (body.unit_price !== undefined) patch.unit_price = this.validateNumericField(body.unit_price, 'Unit Price', 0, undefined, 0);
+        if (body.discount_pct !== undefined) patch.discount_pct = this.validateNumericField(body.discount_pct, 'Disc %', 0, 100, 0);
+        if (body.tax_pct !== undefined) patch.tax_pct = this.validateNumericField(body.tax_pct, 'Tax %', 0, 100, 0);
         if (body.payment_mode !== undefined) {
             patch.payment_mode = cleanText(body.payment_mode) ? this.normalizePaymentMode(body.payment_mode) : null;
         }
@@ -465,11 +560,24 @@ export class V2BillingController {
             body.discount_pct !== undefined ||
             body.tax_pct !== undefined;
 
+        if (
+            body.service_name !== undefined ||
+            body.unit_price !== undefined ||
+            body.discount_pct !== undefined ||
+            body.notes !== undefined
+        ) {
+            await this.assertCatalogOverrideAndNotes(
+                supabase,
+                organizationId,
+                patch.service_name ?? existing.service_name,
+                patch.unit_price ?? Number(existing.unit_price || 0),
+                patch.discount_pct ?? Number(existing.discount_pct || 0),
+                patch.notes !== undefined ? patch.notes : existing.notes,
+            );
+        }
+
         let nextLineTotal = this.round2(Number(existing.line_total || 0));
-        if (body.line_total !== undefined) {
-            nextLineTotal = this.round2(Math.max(0, cleanNumber(body.line_total, 0)));
-            patch.line_total = nextLineTotal;
-        } else if (pricingChanged) {
+        if (pricingChanged) {
             nextLineTotal = this.computeLineTotal(
                 patch.quantity ?? Math.max(1, Number(existing.quantity || 1)),
                 patch.unit_price ?? Math.max(0, Number(existing.unit_price || 0)),
