@@ -9,6 +9,8 @@ import { V2OpVisitsController } from './controllers/v2-op-visits.controller';
 import { V2BillingController } from './controllers/v2-billing.controller';
 import { V2ExpensesController } from './controllers/v2-expenses.controller';
 import { V2DashboardController } from './controllers/v2-dashboard.controller';
+import { V2StaffController } from './controllers/v2-staff.controller';
+import { V2LeadsController } from './controllers/v2-leads.controller';
 
 @Module({
     controllers: [
@@ -20,6 +22,8 @@ import { V2DashboardController } from './controllers/v2-dashboard.controller';
         V2BillingController,
         V2ExpensesController,
         V2DashboardController,
+        V2StaffController,
+        V2LeadsController,
     ],
     providers: [
         V2SupabaseService,

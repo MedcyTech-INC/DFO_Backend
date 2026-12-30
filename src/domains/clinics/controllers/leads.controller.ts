@@ -291,13 +291,89 @@ export class LeadsController {
             }
             const cleanPhone = phoneStr !== undefined && phoneStr !== null ? formatPhoneNumber(String(phoneStr).trim()) : undefined;
 
+            const rawAltPhone = tv(body.alternate_phone) ?? tv(body.alternativePhoneNumber);
+            let cleanAltPhone: string | null | undefined = undefined;
+            if (rawAltPhone !== undefined) {
+                if (rawAltPhone === null || String(rawAltPhone).trim() === '') {
+                    cleanAltPhone = null;
+                } else if (!isValidPhoneNumber(String(rawAltPhone).trim())) {
+                    throw new HttpException({ success: false, error: 'Invalid alternate phone number format' }, HttpStatus.BAD_REQUEST);
+                } else {
+                    cleanAltPhone = formatPhoneNumber(String(rawAltPhone).trim());
+                }
+            }
+
+            const rawAge = tv(body.age);
+            let cleanAge: string | null | undefined = undefined;
+            if (rawAge !== undefined) {
+                if (rawAge === null || String(rawAge).trim() === '') {
+                    cleanAge = null;
+                } else {
+                    const parsedAge = parseInt(String(rawAge), 10);
+                    if (isNaN(parsedAge) || parsedAge < 0 || parsedAge > 120) {
+                        throw new HttpException({ success: false, error: 'Age must be between 0 and 120' }, HttpStatus.BAD_REQUEST);
+                    }
+                    cleanAge = String(parsedAge);
+                }
+            }
+
+            const extraInput = body.extra_details && typeof body.extra_details === 'object' ? body.extra_details : null;
+            let mergedExtra: Record<string, any> | undefined = undefined;
+            if (extraInput) {
+                const { data: existingLead } = await supabase
+                    .from('opdesk_sakhi_clinic_leads')
+                    .select('extra_details')
+                    .eq('id', id)
+                    .eq('clinic_id', clinic_id)
+                    .maybeSingle();
+                const nextExtra: Record<string, any> = {
+                    ...((existingLead?.extra_details && typeof existingLead.extra_details === 'object') ? existingLead.extra_details : {}),
+                };
+                if (extraInput.aadhar !== undefined) {
+                    const aadharDigits = String(extraInput.aadhar || '').replace(/\D/g, '');
+                    if (aadharDigits && (aadharDigits.length !== 12 || /^0+$/.test(aadharDigits))) {
+                        throw new HttpException({ success: false, error: 'Aadhaar must be 12 valid digits' }, HttpStatus.BAD_REQUEST);
+                    }
+                    nextExtra.aadhar = aadharDigits || null;
+                }
+                if (extraInput.email !== undefined) {
+                    const emailVal = String(extraInput.email || '').trim();
+                    if (emailVal && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal)) {
+                        throw new HttpException({ success: false, error: 'Invalid email address format' }, HttpStatus.BAD_REQUEST);
+                    }
+                    nextExtra.email = emailVal || null;
+                }
+                if (extraInput.emergency_contact_phone !== undefined) {
+                    const rawKin = String(extraInput.emergency_contact_phone || '').trim();
+                    if (rawKin) {
+                        const normKin = rawKin.replace(/\D/g, '').slice(-10);
+                        if (normKin.length !== 10 || /^0+$/.test(normKin)) {
+                            throw new HttpException({ success: false, error: 'Kin Contact must be 10 valid digits' }, HttpStatus.BAD_REQUEST);
+                        }
+                        nextExtra.emergency_contact_phone = normKin;
+                    } else {
+                        nextExtra.emergency_contact_phone = null;
+                    }
+                }
+                if (extraInput.dob !== undefined) nextExtra.dob = String(extraInput.dob || '').trim() || null;
+                if (extraInput.blood_group !== undefined) nextExtra.blood_group = String(extraInput.blood_group || '').trim() || null;
+                if (extraInput.marital_status !== undefined) nextExtra.marital_status = String(extraInput.marital_status || '').trim() || null;
+                if (extraInput.street !== undefined) nextExtra.street = String(extraInput.street || '').trim() || null;
+                if (extraInput.area !== undefined) nextExtra.area = String(extraInput.area || '').trim() || null;
+                if (extraInput.reason_of_visit !== undefined) nextExtra.reason_of_visit = String(extraInput.reason_of_visit || '').trim() || null;
+                mergedExtra = nextExtra;
+            }
+
             const updates = this.utils.sanitizePayload({
-                name: tv(body.name), phone: cleanPhone, age: tv(body.age), gender: tv(body.gender),
+                name: tv(body.name), phone: cleanPhone, alternate_phone: cleanAltPhone,
+                age: cleanAge, gender: tv(body.gender), location: tv(body.location),
+                guardian_name: tv(body.guardian_name), notes: tv(body.notes),
                 source: tv(body.source), inquiry: tv(body.inquiry), problem: tv(body.problem),
                 treatment_doctor: tv(body.treatment_doctor) ?? tv(body.treatmentDoctor),
                 treatment_suggested: tv(body.treatment_suggested) ?? tv(body.treatmentSuggested),
                 status: normalizedStatus, assigned_to_user_id: tv(body.assigned_to_user_id) ?? tv(body.assignedToUserId),
                 date_added: tv(body.date_added) ?? tv(body.dateAdded),
+                extra_details: mergedExtra,
             });
             if (!Object.keys(updates).length) throw new HttpException({ success: false, error: 'No fields provided to update' }, HttpStatus.BAD_REQUEST);
             const { data, error } = await supabase
@@ -385,10 +461,31 @@ export class LeadsController {
             }
             const cleanPhone = formatPhoneNumber(phoneStr);
 
-            // Ensure age is provided or can be parsed
+            const savedExtra = (lead.extra_details && typeof lead.extra_details === 'object') ? lead.extra_details : {};
+
+            // Ensure age is provided or can be parsed (0-120)
             const ageStr = String(tv(body.age) ?? lead.age ?? '').trim();
-            if (!ageStr || isNaN(parseInt(ageStr, 10))) {
-                throw new HttpException({ success: false, error: 'A valid numeric age is required for patient registration.' }, HttpStatus.BAD_REQUEST);
+            const parsedAge = parseInt(ageStr, 10);
+            if (!ageStr || isNaN(parsedAge) || parsedAge < 0 || parsedAge > 120) {
+                throw new HttpException({ success: false, error: 'Age must be a valid number between 0 and 120.' }, HttpStatus.BAD_REQUEST);
+            }
+
+            const rawAadhar = String(tv(body.aadhar) ?? savedExtra.aadhar ?? '').replace(/\D/g, '');
+            if (rawAadhar && (rawAadhar.length !== 12 || /^0+$/.test(rawAadhar))) {
+                throw new HttpException({ success: false, error: 'Aadhaar must be 12 valid digits.' }, HttpStatus.BAD_REQUEST);
+            }
+            const rawEmail = String(tv(body.email) ?? savedExtra.email ?? '').trim();
+            if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+                throw new HttpException({ success: false, error: 'Invalid email address format.' }, HttpStatus.BAD_REQUEST);
+            }
+            const rawKinPhone = String(tv(body.emergency_contact_phone) ?? savedExtra.emergency_contact_phone ?? '').trim();
+            let cleanKinPhone: string | undefined = undefined;
+            if (rawKinPhone) {
+                const kinDigits = rawKinPhone.replace(/\D/g, '').slice(-10);
+                if (kinDigits.length !== 10 || /^0+$/.test(kinDigits)) {
+                    throw new HttpException({ success: false, error: 'Kin Contact must be 10 valid digits.' }, HttpStatus.BAD_REQUEST);
+                }
+                cleanKinPhone = kinDigits;
             }
 
             // 3. Decrypt problem and prep data
@@ -403,22 +500,22 @@ export class LeadsController {
                 name: tv(body.name) || lead.name, 
                 mobile: phoneStr,
                 relation: tv(body.relation),
-                marital_status: tv(body.marital_status) ?? tv(body.maritalStatus) ?? null,
+                marital_status: tv(body.marital_status) ?? tv(body.maritalStatus) ?? savedExtra.marital_status ?? null,
                 gender: tv(body.gender) || lead.gender || null,
-                dob: tv(body.dob),
-                age: tv(body.age) || lead.age,
-                blood_group: tv(body.blood_group) ?? tv(body.bloodGroup),
-                aadhar: tv(body.aadhar),
-                email: tv(body.email),
+                dob: tv(body.dob) ?? savedExtra.dob,
+                age: parsedAge.toString(),
+                blood_group: tv(body.blood_group) ?? tv(body.bloodGroup) ?? savedExtra.blood_group,
+                aadhar: rawAadhar || undefined,
+                email: rawEmail || undefined,
                 house: tv(body.house),
-                street: tv(body.street) ?? tv(body.address),
-                area: tv(body.area),
+                street: tv(body.street) ?? tv(body.address) ?? savedExtra.street,
+                area: tv(body.area) ?? savedExtra.area ?? lead.location,
                 city: tv(body.city),
                 district: tv(body.district),
                 state: tv(body.state),
                 postal_code: tv(body.postal_code) ?? tv(body.postalCode),
                 emergency_contact_name: tv(body.emergency_contact_name) || lead.guardian_name,
-                emergency_contact_phone: tv(body.emergency_contact_phone),
+                emergency_contact_phone: cleanKinPhone,
                 emergency_contact_relation: tv(body.emergency_contact_relation),
                 assigned_doctor_id: tv(body.assigned_doctor_id),
                 referral_doctor: tv(body.referral_doctor) ?? tv(body.referralDoctor),

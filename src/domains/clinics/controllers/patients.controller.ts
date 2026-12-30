@@ -238,6 +238,37 @@ export class PatientsController {
                 throw new HttpException({ success: false, error: 'A patient with this exact name and mobile number already exists' }, HttpStatus.CONFLICT);
             }
 
+            let resolvedLeadId = tv(body?.lead_id) || null;
+            const leadAction = String(tv(body?.lead_action) || '').trim().toLowerCase();
+            let matchedLead: any = null;
+            if (!resolvedLeadId) {
+                const last10 = cleanMobile.replace(/\D/g, '').slice(-10);
+                const { data: openLeads } = await supabase
+                    .from('opdesk_sakhi_clinic_leads')
+                    .select('id, name, phone, status, source, problem')
+                    .in('clinic_id', orgClinicIds)
+                    .ilike('phone', `%${last10}%`)
+                    .not('status', 'in', '("Converted","Rejected")')
+                    .order('created_at', { ascending: false })
+                    .limit(1);
+
+                matchedLead = openLeads?.[0] || null;
+                if (matchedLead && leadAction !== 'convert' && leadAction !== 'reject') {
+                    throw new HttpException(
+                        {
+                            success: false,
+                            requiresLeadDecision: true,
+                            matchingLead: matchedLead,
+                            error: `An open lead "${matchedLead.name}" (${matchedLead.phone}) already exists. Choose to convert or reject the lead.`,
+                        },
+                        HttpStatus.CONFLICT,
+                    );
+                }
+                if (matchedLead && leadAction === 'convert') {
+                    resolvedLeadId = matchedLead.id;
+                }
+            }
+
             const autoGenerateUhid = !tv(body?.uhid);
             let uhid = tv(body?.uhid) || (await this.utils.generateUhid(supabase));
             const rawPin = Math.floor(1000 + Math.random() * 9000).toString();
@@ -248,7 +279,7 @@ export class PatientsController {
 
             const buildPayload = (nextUhid: string) =>
                 this.utils.sanitizePayload({
-                    clinic_id, uhid: nextUhid, lead_id: tv(body.lead_id), name, relation: tv(body.relation), marital_status, gender,
+                    clinic_id, uhid: nextUhid, lead_id: resolvedLeadId, name, relation: tv(body.relation), marital_status, gender,
                     dob: tv(body.dob), age: tv(body.age), blood_group: tv(body.blood_group) ?? tv(body.bloodGroup),
                     aadhar: tv(body.aadhar), mobile: cleanMobile, email: tv(body.email), house: tv(body.house),
                     street: tv(body.street) ?? tv(body.address), area: tv(body.area), city: tv(body.city),
@@ -282,6 +313,18 @@ export class PatientsController {
                 break;
             }
             if (error) throw error;
+
+            if (matchedLead && (leadAction === 'convert' || leadAction === 'reject')) {
+                await supabase
+                    .from('opdesk_sakhi_clinic_leads')
+                    .update({ status: leadAction === 'convert' ? 'Converted' : 'Rejected' })
+                    .eq('id', matchedLead.id);
+            } else if (resolvedLeadId) {
+                await supabase
+                    .from('opdesk_sakhi_clinic_leads')
+                    .update({ status: 'Converted' })
+                    .eq('id', resolvedLeadId);
+            }
 
             const actor_id = TenantContext.getUserId();
             try {

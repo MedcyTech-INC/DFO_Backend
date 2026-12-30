@@ -221,11 +221,44 @@ export class V2PatientsController {
         }
 
         const regByUser = cleanText(req.v2User?.name) || cleanText(req.v2User?.email) || cleanText(body?.reg_by);
+        let resolvedLeadId = isUuid(body?.lead_id) ? body.lead_id : null;
+        const leadAction = String(body?.lead_action || '').trim().toLowerCase();
+
+        // Check for existing open lead matching mobile unless lead_id or lead_action is already provided
+        let matchedLead: any = null;
+        if (!resolvedLeadId) {
+            const { data: openLeads } = await supabase
+                .from('opdesk_sakhi_clinic_leads')
+                .select('id, name, phone, status, source, problem')
+                .eq('clinic_id', targetClinicId)
+                .eq('phone', mobile)
+                .not('status', 'in', '("Converted","Rejected")')
+                .order('created_at', { ascending: false })
+                .limit(1);
+
+            matchedLead = openLeads?.[0] || null;
+            if (matchedLead && leadAction !== 'convert' && leadAction !== 'reject') {
+                throw new HttpException(
+                    {
+                        success: false,
+                        requiresLeadDecision: true,
+                        matchingLead: matchedLead,
+                        error: `An open lead "${matchedLead.name}" (${matchedLead.phone}) already exists. Choose to convert or reject the lead.`,
+                    },
+                    HttpStatus.CONFLICT,
+                );
+            }
+            if (matchedLead && leadAction === 'convert') {
+                resolvedLeadId = matchedLead.id;
+            }
+        }
+
         const uhid = cleanText(body?.uhid) || (await this.generateAtomicUhid(supabase, targetClinicId, cleanDate(body?.created_at)));
 
         const payload = {
             clinic_id: targetClinicId,
             uhid,
+            lead_id: resolvedLeadId,
             name,
             mobile,
             age: ageVal !== null ? Math.round(ageVal) : null,
@@ -256,6 +289,19 @@ export class V2PatientsController {
 
         const { data, error } = await supabase.from('opdesk_sakhi_clinic_patients').insert([payload]).select().single();
         if (error) throw new HttpException({ success: false, error: error.message }, HttpStatus.BAD_REQUEST);
+
+        if (matchedLead && (leadAction === 'convert' || leadAction === 'reject')) {
+            await supabase
+                .from('opdesk_sakhi_clinic_leads')
+                .update({ status: leadAction === 'convert' ? 'Converted' : 'Rejected' })
+                .eq('id', matchedLead.id);
+        } else if (resolvedLeadId) {
+            await supabase
+                .from('opdesk_sakhi_clinic_leads')
+                .update({ status: 'Converted' })
+                .eq('id', resolvedLeadId);
+        }
+
         return { success: true, data: this.flattenPatientRow(data) };
     }
 

@@ -128,6 +128,57 @@ export class V2OpVisitsController {
         return maxToken + 1;
     }
 
+    private async assertSlotAvailable(
+        supabase: any,
+        clinicId: string,
+        doctorId: string | null,
+        apptDate: string,
+        startTime: string,
+        status: string,
+        excludeVisitId?: string,
+    ) {
+        if (!doctorId || ['Canceled', 'No Show'].includes(status)) return;
+        const hhmm = toHHMM(startTime);
+        if (!hhmm) return;
+
+        const dow = new Date(`${apptDate}T00:00:00`).getDay();
+        const [{ data: schedules }, { data: existing }] = await Promise.all([
+            supabase
+                .from('opdesk_sakhi_clinic_doctor_schedules')
+                .select('start_time, end_time, slot_capacity')
+                .eq('clinic_id', clinicId)
+                .eq('doctor_id', doctorId)
+                .eq('day_of_week', dow)
+                .eq('is_active', true),
+            supabase
+                .from('opdesk_sakhi_clinic_appointments')
+                .select('id, start_time')
+                .eq('clinic_id', clinicId)
+                .eq('doctor_id', doctorId)
+                .eq('appointment_date', apptDate)
+                .not('status', 'in', '("Canceled","No Show")'),
+        ]);
+
+        const matchingShift = (schedules || []).find(
+            (s: any) => hhmm >= toHHMM(s.start_time) && hhmm < toHHMM(s.end_time),
+        );
+        const capacity = Math.max(1, Number(matchingShift?.slot_capacity) || 1);
+
+        const conflicting = (existing || []).filter(
+            (a: any) => a.id !== excludeVisitId && toHHMM(a.start_time) === hhmm,
+        );
+
+        if (conflicting.length >= capacity) {
+            throw new HttpException(
+                {
+                    success: false,
+                    error: `Slot ${hhmm} on ${apptDate} is already booked for this doctor.`,
+                },
+                HttpStatus.CONFLICT,
+            );
+        }
+    }
+
     @Get()
     async list(
         @Req() req: any,
@@ -486,8 +537,11 @@ export class V2OpVisitsController {
 
         const apptDate = cleanDate(body?.appointment_date) || new Date().toISOString().slice(0, 10);
         const startTime = cleanText(body?.start_time) || '09:00:00';
+        const normalizedStart = startTime.length === 5 ? `${startTime}:00` : startTime;
         const doctorId = isUuid(body?.doctor_id) ? body.doctor_id : null;
         const status = cleanText(body?.status) || 'Scheduled';
+
+        await this.assertSlotAvailable(supabase, targetClinicId, doctorId, apptDate, normalizedStart, status);
 
         let tokenNumber: number | null =
             body?.token_number !== undefined && body?.token_number !== '' && body?.token_number !== null
@@ -502,7 +556,7 @@ export class V2OpVisitsController {
             patient_id: isUuid(body?.patient_id) ? body.patient_id : null,
             doctor_id: doctorId,
             appointment_date: apptDate,
-            start_time: startTime.length === 5 ? `${startTime}:00` : startTime,
+            start_time: normalizedStart,
             patient_name_snapshot: cleanText(body?.patient_name) || 'Walk-in Patient',
             patient_phone_snapshot: cleanText(body?.patient_phone) || '',
             doctor_name_snapshot: cleanText(body?.doctor_name) || '',
@@ -533,7 +587,7 @@ export class V2OpVisitsController {
 
         const { data: current } = await supabase
             .from('opdesk_sakhi_clinic_appointments')
-            .select('clinic_id, appointment_date, doctor_id, token_number')
+            .select('clinic_id, appointment_date, start_time, doctor_id, status, token_number')
             .eq('id', id)
             .single();
 
@@ -557,6 +611,21 @@ export class V2OpVisitsController {
         if (body.status !== undefined) patch.status = cleanText(body.status);
         if (body.visit_reason !== undefined) patch.visit_reason = cleanText(body.visit_reason);
         if (body.token_number !== undefined) patch.token_number = body.token_number === '' || body.token_number === null ? null : cleanNumber(body.token_number, 0);
+
+        if (
+            current?.clinic_id &&
+            (patch.appointment_date !== undefined || patch.start_time !== undefined || patch.doctor_id !== undefined || patch.status !== undefined)
+        ) {
+            await this.assertSlotAvailable(
+                supabase,
+                current.clinic_id,
+                patch.doctor_id !== undefined ? patch.doctor_id : current.doctor_id,
+                patch.appointment_date ?? current.appointment_date,
+                patch.start_time ?? current.start_time,
+                patch.status ?? current.status,
+                id,
+            );
+        }
 
         if (patch.status === 'Checked-In' && patch.token_number === undefined && !current?.token_number && current?.clinic_id) {
             const targetDate = patch.appointment_date || current.appointment_date || new Date().toISOString().slice(0, 10);

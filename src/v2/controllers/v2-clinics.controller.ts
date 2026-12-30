@@ -8,6 +8,63 @@ import { cleanText, isUuid, resolveClinicScope } from '../v2-excel.helper';
 export class V2ClinicsController {
     constructor(private readonly supabaseService: V2SupabaseService) {}
 
+    private async assertUniqueBranchCode(
+        supabase: any,
+        organizationId: string | null | undefined,
+        branchCode: string | null,
+        excludeId?: string,
+    ) {
+        if (!branchCode) {
+            throw new HttpException({ success: false, error: 'Branch Code is required.' }, HttpStatus.BAD_REQUEST);
+        }
+        if (!/^[A-Z0-9_-]{1,12}$/.test(branchCode)) {
+            throw new HttpException(
+                { success: false, error: 'Branch Code must be 1–12 alphanumeric characters (e.g. VSP, VZM, GWK).' },
+                HttpStatus.BAD_REQUEST,
+            );
+        }
+
+        let query = supabase
+            .from('opdesk_clinics')
+            .select('id, name, branch_code')
+            .ilike('branch_code', branchCode);
+
+        if (organizationId) {
+            query = query.eq('organization_id', organizationId);
+        }
+        if (excludeId) {
+            query = query.neq('id', excludeId);
+        }
+
+        const { data: dup } = await query.limit(1);
+        if (dup && dup.length > 0) {
+            throw new HttpException(
+                {
+                    success: false,
+                    error: `Branch Code "${branchCode}" is already used by "${dup[0].name}". Each branch must have a unique code.`,
+                },
+                HttpStatus.CONFLICT,
+            );
+        }
+    }
+
+    private validateOptionalContact(phoneRaw: any, emailRaw: any) {
+        const phoneText = cleanText(phoneRaw);
+        let contact_phone: string | null = null;
+        if (phoneText) {
+            const digits = phoneText.replace(/\D/g, '').slice(-10);
+            if (digits.length !== 10 || /^0+$/.test(digits)) {
+                throw new HttpException({ success: false, error: 'Phone must be 10 valid digits.' }, HttpStatus.BAD_REQUEST);
+            }
+            contact_phone = digits;
+        }
+        const contact_email = cleanText(emailRaw);
+        if (contact_email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact_email)) {
+            throw new HttpException({ success: false, error: 'Invalid email address format.' }, HttpStatus.BAD_REQUEST);
+        }
+        return { contact_phone, contact_email };
+    }
+
     @Get()
     async list(@Req() req: any, @Query('search') search?: string) {
         const supabase = this.supabaseService.getClient();
@@ -41,12 +98,16 @@ export class V2ClinicsController {
         const name = cleanText(body?.name);
         if (!name) throw new HttpException({ success: false, error: 'Clinic name is required' }, HttpStatus.BAD_REQUEST);
 
+        const branchCode = cleanText(body?.branch_code)?.toUpperCase() || null;
+        await this.assertUniqueBranchCode(supabase, organizationId, branchCode);
+        const { contact_phone, contact_email } = this.validateOptionalContact(body?.contact_phone, body?.contact_email);
+
         const payload = {
             name,
-            branch_code: cleanText(body?.branch_code)?.toUpperCase() || null,
+            branch_code: branchCode,
             address: cleanText(body?.address),
-            contact_phone: cleanText(body?.contact_phone),
-            contact_email: cleanText(body?.contact_email),
+            contact_phone,
+            contact_email,
             is_active: body?.is_active !== false,
             organization_id: organizationId,
         };
@@ -60,12 +121,28 @@ export class V2ClinicsController {
     async update(@Req() req: any, @Param('id') id: string, @Body() body: any) {
         if (!isUuid(id)) throw new HttpException({ success: false, error: 'Invalid clinic id' }, HttpStatus.BAD_REQUEST);
         const supabase = this.supabaseService.getClient();
+        const { organizationId } = await resolveClinicScope(supabase, req.v2User);
+
         const patch: Record<string, any> = {};
-        if (body.name !== undefined) patch.name = cleanText(body.name);
-        if (body.branch_code !== undefined) patch.branch_code = cleanText(body.branch_code)?.toUpperCase() || null;
+        if (body.name !== undefined) {
+            const name = cleanText(body.name);
+            if (!name) throw new HttpException({ success: false, error: 'Clinic name cannot be empty' }, HttpStatus.BAD_REQUEST);
+            patch.name = name;
+        }
+        if (body.branch_code !== undefined) {
+            const branchCode = cleanText(body.branch_code)?.toUpperCase() || null;
+            await this.assertUniqueBranchCode(supabase, organizationId, branchCode, id);
+            patch.branch_code = branchCode;
+        }
         if (body.address !== undefined) patch.address = cleanText(body.address);
-        if (body.contact_phone !== undefined) patch.contact_phone = cleanText(body.contact_phone);
-        if (body.contact_email !== undefined) patch.contact_email = cleanText(body.contact_email);
+        if (body.contact_phone !== undefined) {
+            const { contact_phone } = this.validateOptionalContact(body.contact_phone, undefined);
+            patch.contact_phone = contact_phone;
+        }
+        if (body.contact_email !== undefined) {
+            const { contact_email } = this.validateOptionalContact(undefined, body.contact_email);
+            patch.contact_email = contact_email;
+        }
         if (body.is_active !== undefined) patch.is_active = Boolean(body.is_active);
 
         const { data, error } = await supabase.from('opdesk_clinics').update(patch).eq('id', id).select().single();
@@ -103,12 +180,14 @@ export class V2ClinicsController {
                     continue;
                 }
                 const branchCode = cleanText(r?.branch_code)?.toUpperCase() || null;
+                await this.assertUniqueBranchCode(supabase, organizationId, branchCode, isUuid(r?.id) ? r.id : undefined);
+                const { contact_phone, contact_email } = this.validateOptionalContact(r?.contact_phone, r?.contact_email);
                 const payload = {
                     name,
                     branch_code: branchCode,
                     address: cleanText(r?.address),
-                    contact_phone: cleanText(r?.contact_phone),
-                    contact_email: cleanText(r?.contact_email),
+                    contact_phone,
+                    contact_email,
                     is_active: r?.is_active !== false && String(r?.is_active).toLowerCase() !== 'false',
                     organization_id: organizationId,
                 };
